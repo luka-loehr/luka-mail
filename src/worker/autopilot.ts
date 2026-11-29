@@ -6,9 +6,10 @@
 // and write reply drafts. It never sends, deletes or forwards. A kill switch
 // and a daily spending cap live in the settings table.
 
+import { MONTHLY_AI_HARD_CAP_USD } from "./budget";
 import { NEEDS_REPLY_THRESHOLD, SPAM_THRESHOLD, triageMail, type Category, type Triage } from "./triage";
 import type { Env, MessageRow } from "./types";
-import { autopilotSpendToday } from "./usage";
+import { aiSpendThisMonth, autopilotSpendToday } from "./usage";
 
 export const RULE_CATEGORIES = ["personal", "school", "agent", "notification", "code", "receipt", "newsletter"] as const;
 export const RULE_ACTIONS = ["archive", "read", "star"] as const;
@@ -56,9 +57,10 @@ export async function writeAutopilotSettings(env: Env, patch: Partial<AutopilotS
   return readAutopilotSettings(env);
 }
 
-/** True while today's autopilot spending is under the cap. */
+/** True while today's and this month's autopilot spending are under their caps. */
 export async function withinBudget(env: Env, settings: AutopilotSettings): Promise<boolean> {
-  return await autopilotSpendToday(env) < settings.dailyCapUsd;
+  const [today, month] = await Promise.all([autopilotSpendToday(env), aiSpendThisMonth(env)]);
+  return today < settings.dailyCapUsd && month < MONTHLY_AI_HARD_CAP_USD;
 }
 
 export interface RuleRow {

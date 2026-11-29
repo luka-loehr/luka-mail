@@ -2,6 +2,7 @@
 // rates for each model; Cloudflare bills them as neurons at $0.011 per 1,000
 // neurons, with 10,000 neurons per day included free.
 
+import { consumeMonthlyBudget, ResourceBudgetExceededError } from "./budget";
 import type { Env } from "./types";
 
 export const FREE_DAILY_NEURONS = 10_000;
@@ -67,6 +68,14 @@ export async function recordAiRun(env: Env, record: AiRunRecord): Promise<RunCos
       record.prompt?.slice(0, 500) ?? null, record.identity, record.toolCalls,
       record.usage.inputTokens, record.usage.cachedInputTokens, record.usage.outputTokens,
       cost.neurons, cost.costUsd, record.durationMs).run();
+  const microUsd = Math.max(1, Math.ceil(cost.costUsd * 1_000_000));
+  try {
+    await consumeMonthlyBudget(env, "ai_micro_usd", microUsd);
+  } catch (error) {
+    if (!(error instanceof ResourceBudgetExceededError)) throw error;
+    // The current AI run already completed; tripping the circuit breaker
+    // guarantees all subsequent AI calls in this month are blocked.
+  }
   return cost;
 }
 
@@ -92,5 +101,12 @@ export async function dailyNeurons(env: Env): Promise<DailyNeurons> {
 export async function autopilotSpendToday(env: Env): Promise<number> {
   const row = await env.DB.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS spent FROM ai_runs
     WHERE kind IN ('triage', 'draft', 'brief') AND created_at >= date('now')`).first<{ spent: number }>();
+  return row?.spent ?? 0;
+}
+
+// Total Workers AI spend recorded in the current UTC calendar month.
+export async function aiSpendThisMonth(env: Env): Promise<number> {
+  const row = await env.DB.prepare(`SELECT COALESCE(SUM(cost_usd), 0) AS spent FROM ai_runs
+    WHERE created_at >= date('now', 'start of month')`).first<{ spent: number }>();
   return row?.spent ?? 0;
 }

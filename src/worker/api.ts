@@ -1,3 +1,4 @@
+import { ResourceBudgetExceededError } from "./budget";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
@@ -1040,6 +1041,9 @@ api.get("/audit", requireScope("audit:read"), async (c) => {
 });
 
 api.onError((error, c) => {
+  if (error instanceof ResourceBudgetExceededError) {
+    return apiError(c, 429, "Monthly resource budget cap reached", { code: "resource_budget_exceeded", retryable: false });
+  }
   console.error("API request failed", { requestId: c.get("requestId"), error: String(error) });
   return apiError(c, 500, "Internal server error");
 });

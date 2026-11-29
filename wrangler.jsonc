@@ -39,7 +39,7 @@
     { "name": "EMAIL" }
   ],
   "ai": { "binding": "AI" },
-  "limits": { "cpu_ms": 300000 },
+  "limits": { "cpu_ms": 30000 },
   "triggers": {
     "crons": ["*/15 * * * *"]
   },

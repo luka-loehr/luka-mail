@@ -33,9 +33,14 @@ export async function runMaintenance(env: Env, cleanup: boolean): Promise<Mainte
         (SELECT message_row_id FROM send_requests WHERE status = 'unknown' AND message_row_id IS NOT NULL)`),
   ]);
 
+  // Never re-enqueue poison inbound messages forever: fail any pending inbound
+  // message created over 2 hours ago so cron + queue cannot form a retry loop.
+  await env.DB.prepare(`UPDATE messages SET status = 'failed', updated_at = CURRENT_TIMESTAMP
+    WHERE direction = 'inbound' AND status = 'pending' AND created_at < datetime('now', '-2 hours')`).run();
+
   const staleInbound = await env.DB.prepare(`SELECT id, sender_address, recipients_json, raw_key, received_at, size
     FROM messages WHERE direction = 'inbound' AND status = 'pending'
-      AND updated_at < datetime('now', '-15 minutes') ORDER BY updated_at LIMIT 50`).all<StaleInboundRow>();
+      AND updated_at < datetime('now', '-15 minutes') ORDER BY updated_at LIMIT 20`).all<StaleInboundRow>();
   let recoveredInbound = 0;
   let missingInboundObjects = 0;
   for (const row of staleInbound.results) {
@@ -68,6 +73,7 @@ export async function runMaintenance(env: Env, cleanup: boolean): Promise<Mainte
       env.DB.prepare("DELETE FROM native_authorization_requests WHERE datetime(expires_at) <= datetime('now')"),
       env.DB.prepare("DELETE FROM native_authorization_codes WHERE datetime(expires_at) <= datetime('now')"),
       env.DB.prepare("DELETE FROM native_sessions WHERE datetime(expires_at) <= datetime('now')"),
+      env.DB.prepare("DELETE FROM resource_usage_monthly WHERE month < strftime('%Y-%m', 'now', '-18 months')"),
     ]);
   }
 
