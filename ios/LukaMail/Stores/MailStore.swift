@@ -210,9 +210,11 @@ final class MailStore {
         let candidate = APIClient(configuration: configuration)
 
         if let cachedSession = await cache.session(endpoint: endpoint),
-           let selected = cachedSession.identities.contains(where: { $0.address == selectedInbox })
-            ? selectedInbox
-            : cachedSession.identities.first?.address,
+           let selected = Self.selectedInboxAfterIdentityRefresh(
+               current: selectedInbox,
+               owner: cachedSession.who.owner,
+               available: cachedSession.identities
+           ),
            !Task.isCancelled, bootstrapTaskID == taskID {
             establishSession(
                 client: candidate,
@@ -233,8 +235,11 @@ final class MailStore {
             async let fetchedIdentities = candidate.identities()
             let (who, available) = try await (fetchedWho, fetchedIdentities)
             guard !Task.isCancelled, bootstrapTaskID == taskID else { return }
-            let fallbackIdentity = available.first?.address
-            guard let selected = available.contains(where: { $0.address == selectedInbox }) ? selectedInbox : fallbackIdentity else {
+            guard let selected = Self.selectedInboxAfterIdentityRefresh(
+                current: selectedInbox,
+                owner: who.owner,
+                available: available
+            ) else {
                 configured = false
                 presentError("No Mailbox Available", "No enabled mail identity is available for this passkey session.")
                 return
@@ -287,8 +292,11 @@ final class MailStore {
         do {
             let who = try await client.whoAmI()
             let available = try await client.identities()
-            guard let first = available.first?.address else { return }
-            let selected = available.contains(where: { $0.address == selectedInbox }) ? selectedInbox : first
+            guard let selected = Self.selectedInboxAfterIdentityRefresh(
+                current: selectedInbox,
+                owner: who.owner,
+                available: available
+            ) else { return }
             let snapshot = try await client.mailboxSnapshot(folder: .inbox, identity: selected, includeAddresses: true)
             establishSession(client: client, who: who, identities: available, selectedInbox: selected)
             await applySnapshot(snapshot, key: RefreshKey(mailbox: .inbox, query: "", identity: selected, includeAddresses: true),
@@ -326,9 +334,11 @@ final class MailStore {
             async let fetchedWho = candidate.whoAmI()
             async let fetchedIdentities = candidate.identities()
             let (who, available) = try await (fetchedWho, fetchedIdentities)
-            guard let selected = available.contains(where: { $0.address == selectedInbox })
-                ? selectedInbox
-                : available.first?.address else {
+            guard let selected = Self.selectedInboxAfterIdentityRefresh(
+                current: selectedInbox,
+                owner: who.owner,
+                available: available
+            ) else {
                 throw MailAPIError.invalidResponse("/v1/addresses")
             }
             isDemoMode = false
@@ -625,7 +635,11 @@ final class MailStore {
                     await cache.saveSession(CachedMailSession(who: who, identities: available), endpoint: endpoint)
                 }
             }
-            if let fallback = Self.selectedInboxAfterIdentityRefresh(current: selectedInbox, available: available),
+            if let fallback = Self.selectedInboxAfterIdentityRefresh(
+                current: selectedInbox,
+                owner: sessionWho?.owner,
+                available: available
+            ),
                fallback != selectedInbox {
                 await selectInbox(fallback)
             }
@@ -638,8 +652,19 @@ final class MailStore {
         }
     }
 
-    static func selectedInboxAfterIdentityRefresh(current: String, available: [MailIdentity]) -> String? {
-        available.contains(where: { $0.address == current }) ? current : available.first?.address
+    static func selectedInboxAfterIdentityRefresh(
+        current: String,
+        owner: String? = nil,
+        available: [MailIdentity]
+    ) -> String? {
+        if available.contains(where: { $0.address == current }) {
+            return current
+        }
+        if let owner,
+           let ownerMatch = available.first(where: { $0.address.caseInsensitiveCompare(owner) == .orderedSame }) {
+            return ownerMatch.address
+        }
+        return available.first?.address
     }
 
     private func synchronizeMailboxDelta(identity watchedIdentity: String, generation: UUID, client: APIClient) async throws {

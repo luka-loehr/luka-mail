@@ -419,6 +419,18 @@ struct LukaMailTests {
     }
 
     @Test @MainActor
+    func launchInboxPrefersOwnerIdentityBeforeAlphabeticalFallback() {
+        let alpha = MailIdentity(address: "abuse@example.com", displayName: "Abuse")
+        let owner = MailIdentity(address: "owner@example.com", displayName: "Owner")
+        let work = MailIdentity(address: "work@example.com", displayName: "Work")
+        let available = [alpha, owner, work]
+
+        #expect(MailStore.selectedInboxAfterIdentityRefresh(current: "", owner: "OWNER@example.com", available: available) == owner.address)
+        #expect(MailStore.selectedInboxAfterIdentityRefresh(current: work.address, owner: owner.address, available: available) == work.address)
+        #expect(MailStore.selectedInboxAfterIdentityRefresh(current: "", owner: "missing@example.com", available: available) == alpha.address)
+    }
+
+    @Test @MainActor
     func spamMessagesStayOutOfInboxDeltasAndInlineAttachmentsRejectUnsafeTypes() {
         var spamMessage = Self.testMessage(id: "spam-1", folder: "inbox", receivedAt: "2026-08-12T12:00:00Z")
         spamMessage.spam = true
