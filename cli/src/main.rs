@@ -837,12 +837,10 @@ fn parse_budget_month(value: &str) -> Result<String, String> {
         && bytes[4] == b'-'
         && bytes[0..4].iter().all(u8::is_ascii_digit)
         && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && let Ok(month) = value[5..7].parse::<u8>()
+        && (1..=12).contains(&month)
     {
-        if let Ok(month) = value[5..7].parse::<u8>() {
-            if (1..=12).contains(&month) {
-                return Ok(value.to_owned());
-            }
-        }
+        return Ok(value.to_owned());
     }
     Err("expected a UTC month formatted as YYYY-MM (e.g. 2026-12)".to_owned())
 }
@@ -1199,9 +1197,8 @@ fn format_budget_report(value: &Value) -> String {
                     .get("percent_used")
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0);
-                let unit = sanitize_terminal_text(
-                    entry.get("unit").and_then(Value::as_str).unwrap_or(""),
-                );
+                let unit =
+                    sanitize_terminal_text(entry.get("unit").and_then(Value::as_str).unwrap_or(""));
                 let safe_name = sanitize_terminal_text(name);
                 let _ = writeln!(
                     out,
@@ -2862,7 +2859,14 @@ mod tests {
         };
         assert_eq!(args.month.as_deref(), Some("2026-01"));
 
-        for invalid in ["2026-00", "2026-13", "2026-1", "26-12", "2026-12-01", "not-a-month"] {
+        for invalid in [
+            "2026-00",
+            "2026-13",
+            "2026-1",
+            "26-12",
+            "2026-12-01",
+            "not-a-month",
+        ] {
             assert!(
                 Cli::try_parse_from(["lmail", "budget", "--month", invalid]).is_err(),
                 "expected invalid month {invalid:?} to be rejected"
