@@ -95,6 +95,16 @@ struct MacMessageDetailView: View {
                     Button(message.unread ? "Mark as Read" : "Mark as Unread") {
                         Task { await store.update(id: message.id, update: MessageUpdate(unread: !message.unread)) }
                     }
+                    if !message.isOutbound {
+                        if let existingDraft = store.replyDraft(for: message.id) {
+                            Button("Open Reply Draft") { compose(existingDraft) }
+                        } else {
+                            Button("Draft Reply with Clef") {
+                                Task { await store.draftReply(for: message.id) }
+                            }
+                            .disabled(store.draftingMessageID == message.id)
+                        }
+                    }
                     ShareLink(item: message.shareText) { Text("Share…") }
                     Divider()
                     Button("Show Original Message") { Task { await previewOriginal(message) } }
@@ -111,6 +121,26 @@ struct MacMessageDetailView: View {
                 .font(.title2.bold())
                 .textSelection(.enabled)
                 .accessibilityAddTraits(.isHeader)
+
+            let replyDraft = store.replyDraft(for: message.id)
+            let primaryAction = store.autopilotActions(for: message.id).first
+            TriageDetailCard(
+                triage: message.triage,
+                primaryAction: primaryAction,
+                canDraftReply: !message.isOutbound && replyDraft == nil,
+                isDrafting: store.draftingMessageID == message.id,
+                isUndoing: primaryAction != nil && store.undoingActionID == primaryAction?.id,
+                onDraftReply: { Task { await store.draftReply(for: message.id) } },
+                onUndo: { action in Task { await store.undoAutopilotAction(action) } }
+            )
+
+            if let replyDraft {
+                ReplyDraftCard(
+                    draft: replyDraft,
+                    onEdit: { compose(replyDraft) },
+                    onDiscard: { Task { await store.deleteDraft(replyDraft) } }
+                )
+            }
 
             let files = message.attachments.filter { $0.disposition != "inline" || $0.contentId == nil }
             if !files.isEmpty { attachments(files) }

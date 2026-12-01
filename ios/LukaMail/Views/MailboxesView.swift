@@ -125,6 +125,15 @@ private struct DraftRow: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
+            if draft.replyToMessageId != nil {
+                TriagePill(
+                    title: "Reply Draft",
+                    systemImage: "arrowshape.turn.up.left",
+                    foreground: .accentColor,
+                    background: Color.accentColor.opacity(0.14)
+                )
+                .padding(.top, 2)
+            }
         }
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)

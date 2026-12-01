@@ -450,6 +450,227 @@ struct LukaMailTests {
         #expect(!tempURL.lastPathComponent.contains(".."))
     }
 
+    @Test
+    func decodesMessageTriageAndNullTriageFromOpenAPIContract() throws {
+        let decoder = JSONDecoder()
+        let triaged = try decoder.decode(MailMessage.self, from: Data("""
+        {
+          "id": "msg_1",
+          "threadId": "thr_1",
+          "direction": "inbound",
+          "folder": "inbox",
+          "subject": "Proposal review",
+          "sender": { "name": "Elena", "address": "elena@example.com", "avatarColor": "#0a84ff" },
+          "recipients": [{ "name": "Alex", "address": "alex@example.com" }],
+          "preview": "Please let me know by Friday.",
+          "receivedAt": "2026-08-12T10:00:00Z",
+          "unread": true,
+          "starred": false,
+          "hasAttachments": false,
+          "attachmentCount": 0,
+          "storedAttachmentCount": 0,
+          "attachmentsTruncated": false,
+          "size": 512,
+          "spam": false,
+          "triage": {
+            "category": "personal",
+            "confidence": 0.94,
+            "needsReply": true,
+            "urgency": 3
+          }
+        }
+        """.utf8))
+
+        #expect(triaged.triage?.category == "personal")
+        #expect(triaged.triage?.confidence == 0.94)
+        #expect(triaged.triage?.needsReply == true)
+        #expect(triaged.triage?.urgency == 3)
+        #expect(triaged.triage?.priority == .urgent)
+        #expect(triaged.triage?.confidencePercent == 94)
+        #expect(triaged.triage?.reasonSummary() == "Personal (94%) · Urgent · Needs reply")
+        #expect(triaged.triage?.reasonSummary(actionDetail: "personal 94%, urgency 3") == "personal 94%, urgency 3")
+        #expect(triaged.accessibilitySummary(hasReplyDraft: true).contains("Reply draft ready"))
+        #expect(triaged.accessibilitySummary(hasReplyDraft: true).contains("Urgent"))
+
+        let untriaged = try decoder.decode(MailDetail.self, from: Data("""
+        {
+          "id": "msg_2",
+          "threadId": "thr_2",
+          "direction": "inbound",
+          "folder": "inbox",
+          "subject": "Plain note",
+          "sender": { "address": "sam@example.com" },
+          "recipients": [{ "address": "alex@example.com" }],
+          "preview": "Hello",
+          "receivedAt": "2026-08-12T09:00:00Z",
+          "unread": false,
+          "starred": false,
+          "hasAttachments": false,
+          "attachmentCount": 0,
+          "storedAttachmentCount": 0,
+          "attachmentsTruncated": false,
+          "size": 128,
+          "spam": false,
+          "triage": null,
+          "messageId": "<msg_2@example.com>",
+          "inReplyTo": null,
+          "cc": [],
+          "text": "Hello",
+          "html": null,
+          "attachments": [],
+          "thread": [],
+          "threadTruncated": false
+        }
+        """.utf8))
+
+        #expect(untriaged.triage == nil)
+        #expect(untriaged.spam == false)
+    }
+
+    @Test
+    func decodesAutopilotActionsUndoAndDraftResponses() throws {
+        let decoder = JSONDecoder()
+        let actionsResponse = try decoder.decode(AutopilotActionsResponse.self, from: Data("""
+        {
+          "actions": [
+            {
+              "id": "9c4b18e2-0000-4000-8000-000000000001",
+              "messageId": "msg_1",
+              "ruleId": "default-newsletter",
+              "action": "archive",
+              "detail": "newsletter 96%, urgency 0",
+              "draftId": null,
+              "subject": "Weekly digest",
+              "sender": { "name": "Digest", "address": "news@example.com" },
+              "identity": "alex@example.com",
+              "createdAt": "2026-08-12T10:05:00Z",
+              "undoneAt": null
+            }
+          ],
+          "nextBefore": "2026-08-12T10:05:00Z"
+        }
+        """.utf8))
+
+        #expect(actionsResponse.actions.count == 1)
+        #expect(actionsResponse.actions.first?.detail == "newsletter 96%, urgency 0")
+        #expect(actionsResponse.actions.first?.isUndone == false)
+        #expect(actionsResponse.nextBefore == "2026-08-12T10:05:00Z")
+
+        let undo = try decoder.decode(AutopilotUndoResponse.self, from: Data("""
+        {"undone":true,"id":"9c4b18e2-0000-4000-8000-000000000001","action":"archive","messageId":"msg_1","note":null}
+        """.utf8))
+        #expect(undo.undone)
+        #expect(undo.action == "archive")
+        #expect(undo.note == nil)
+
+        let draftResponse = try decoder.decode(AutopilotDraftResponse.self, from: Data("""
+        {
+          "drafted": true,
+          "messageId": "msg_1",
+          "draft": {
+            "id": "draft-clef-1",
+            "subject": "Re: Proposal review",
+            "text": "Thanks Elena, I will review before Friday.",
+            "to": ["elena@example.com"]
+          }
+        }
+        """.utf8))
+        #expect(draftResponse.drafted)
+        #expect(draftResponse.draft?.id == "draft-clef-1")
+        #expect(draftResponse.draft?.to == ["elena@example.com"])
+    }
+
+    @Test @MainActor
+    func storeReconcilesReplyDraftsAndAutopilotActions() {
+        let olderReply = Draft(
+            id: "draft-old",
+            from: "alex@example.com",
+            replyToMessageId: "msg_1",
+            to: ["elena@example.com"],
+            cc: [],
+            bcc: [],
+            subject: "Re: Proposal",
+            text: "Older draft",
+            updatedAt: "2026-08-12T09:00:00Z"
+        )
+        let standalone = Draft(
+            id: "draft-standalone",
+            from: "alex@example.com",
+            replyToMessageId: nil,
+            to: ["sam@example.com"],
+            cc: [],
+            bcc: [],
+            subject: "Notes",
+            text: "Standalone",
+            updatedAt: "2026-08-12T12:00:00Z"
+        )
+        let response = AutopilotDraftResponse(
+            drafted: true,
+            messageId: "msg_1",
+            draft: AutopilotDraftSummary(
+                id: "draft-new",
+                subject: "Re: Proposal",
+                text: "Fresh Clef reply",
+                to: ["elena@example.com"]
+            )
+        )
+
+        let applied = MailStore.applyingAutopilotDraft(
+            response,
+            from: "alex@example.com",
+            into: [olderReply, standalone],
+            now: MailDate.parse("2026-08-12T13:00:00Z") ?? .now
+        )
+        #expect(applied.draft?.id == "draft-new")
+        #expect(applied.draft?.replyToMessageId == "msg_1")
+        #expect(MailStore.replyDraft(for: "msg_1", in: applied.drafts)?.id == "draft-new")
+        #expect(MailStore.replyDraft(for: "msg_other", in: applied.drafts) == nil)
+
+        let skipped = MailStore.applyingAutopilotDraft(
+            AutopilotDraftResponse(drafted: false, messageId: "msg_1", draft: nil),
+            from: "alex@example.com",
+            into: applied.drafts
+        )
+        #expect(skipped.draft == nil)
+        #expect(skipped.drafts.count == applied.drafts.count)
+
+        let activeAction = AutopilotAction(
+            id: "act-1",
+            messageId: "msg_1",
+            ruleId: nil,
+            action: "draft",
+            detail: "personal 94%, urgency 3",
+            draftId: "draft-new",
+            subject: "Proposal",
+            sender: MailAddress(name: "Elena", address: "elena@example.com"),
+            identity: "alex@example.com",
+            createdAt: "2026-08-12T13:00:00Z",
+            undoneAt: nil
+        )
+        let undoneAction = AutopilotAction(
+            id: "act-0",
+            messageId: "msg_1",
+            ruleId: "rule-1",
+            action: "read",
+            detail: "personal 88%, urgency 1",
+            draftId: nil,
+            subject: "Proposal",
+            sender: MailAddress(name: "Elena", address: "elena@example.com"),
+            identity: "alex@example.com",
+            createdAt: "2026-08-12T12:00:00Z",
+            undoneAt: "2026-08-12T12:05:00Z"
+        )
+        let active = MailStore.autopilotActions(for: "msg_1", in: [undoneAction, activeAction])
+        #expect(active.map(\.id) == ["act-1"])
+
+        let afterUndo = MailStore.markingAutopilotActionUndone(
+            id: "act-1",
+            in: [undoneAction, activeAction],
+            at: "2026-08-12T13:05:00Z"
+        )
+        #expect(MailStore.autopilotActions(for: "msg_1", in: afterUndo).isEmpty)
+    }
+
     private static func testMessage(id: String, folder: String, receivedAt: String) -> MailMessage {
         MailMessage(id: id, threadId: "thread-\(id)", direction: "inbound", folder: folder,
             subject: id, sender: MailAddress(address: "sender@example.com"),

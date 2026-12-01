@@ -43,6 +43,9 @@ final class MailStore {
     private(set) var loadingMore = false
     private(set) var messages: [MailMessage] = []
     private(set) var drafts: [Draft] = []
+    private(set) var autopilotActions: [AutopilotAction] = []
+    private(set) var draftingMessageID: String?
+    private(set) var undoingActionID: String?
     private(set) var detail: MailDetail?
     private(set) var summary: MailSummary?
     private(set) var identities: [MailIdentity] = []
@@ -79,6 +82,7 @@ final class MailStore {
     private var sessionWho: WhoAmI?
     private var contactsIdentity: String?
     @ObservationIgnored private var contactRequestGeneration: UUID?
+    @ObservationIgnored private var autopilotActionsRequestGeneration: UUID?
     @ObservationIgnored private var cache: MailCache
     // Rows own their decoded image state. Keeping these transport/cache maps out
     // of Observation prevents one newly loaded sender logo from invalidating the
@@ -462,12 +466,16 @@ final class MailStore {
         bootstrapFinished = true
         messages = []
         drafts = []
+        autopilotActions = []
+        draftingMessageID = nil
+        undoingActionID = nil
         detail = nil
         summary = nil
         identities = []
         contacts = []
         contactsIdentity = nil
         contactRequestGeneration = nil
+        autopilotActionsRequestGeneration = nil
         senderLogos = [:]
         missingSenderLogos = []
         senderLogoRequests.values.forEach { $0.cancel() }
@@ -504,9 +512,13 @@ final class MailStore {
         selectedInbox = address
         messages = []
         drafts = []
+        autopilotActions = []
+        draftingMessageID = nil
+        undoingActionID = nil
         contacts = []
         contactsIdentity = nil
         contactRequestGeneration = nil
+        autopilotActionsRequestGeneration = nil
         detail = nil
         nextCursor = nil
         mailboxRevision = nil
@@ -754,6 +766,8 @@ final class MailStore {
             detail?.folder = message.folder
             detail?.unread = message.unread
             detail?.starred = message.starred
+            detail?.spam = message.spam
+            detail?.triage = message.triage
         }
     }
 
@@ -802,7 +816,9 @@ final class MailStore {
             html: nil,
             attachments: [],
             thread: [message],
-            threadTruncated: false
+            threadTruncated: false,
+            spam: message.spam,
+            triage: message.triage
         )
     }
 
@@ -952,6 +968,10 @@ final class MailStore {
         await warmSenderLogoCache(for: snapshot.messages)
         guard !Task.isCancelled, sessionGeneration == generation, selectedInbox == key.identity else { return }
         recordSuccessfulSync()
+        let actionIdentity = key.identity
+        Task { @MainActor [weak self] in
+            await self?.loadAutopilotActions(identity: actionIdentity)
+        }
     }
 
     func loadMoreIfNeeded(after message: MailMessage) async {
@@ -1067,7 +1087,11 @@ final class MailStore {
             attachments: attachments
         )
         _ = try await client.send(request)
-        if let id = draft.id { try? await client.deleteDraft(id: id) }
+        if let id = draft.id {
+            try? await client.deleteDraft(id: id)
+            drafts.removeAll { $0.id == id }
+            await cache.saveDrafts(drafts, endpoint: endpoint, identity: selectedInbox)
+        }
         await loadContacts(identity: draft.from)
     }
 
@@ -1186,6 +1210,167 @@ final class MailStore {
             ), !Self.isCancellation(error) else { return }
             recordBackgroundFailure(error)
             presentError("Couldn’t Save Change", Self.friendlyActionErrorMessage(error))
+        }
+    }
+
+    func replyDraft(for messageID: String) -> Draft? {
+        Self.replyDraft(for: messageID, in: drafts)
+    }
+
+    func autopilotActions(for messageID: String) -> [AutopilotAction] {
+        Self.autopilotActions(for: messageID, in: autopilotActions)
+    }
+
+    func loadAutopilotActions(identity requestedIdentity: String? = nil) async {
+        guard let client, canPerformRequests else { return }
+        let target = requestedIdentity ?? selectedInbox
+        guard !target.isEmpty else { return }
+        let generation = sessionGeneration
+        let requestID = UUID()
+        autopilotActionsRequestGeneration = requestID
+        do {
+            let response = try await client.autopilotActions(identity: target)
+            guard Self.requestContextIsCurrent(
+                requestID: requestID,
+                currentRequestID: autopilotActionsRequestGeneration,
+                generation: generation,
+                currentGeneration: sessionGeneration,
+                identity: target,
+                currentIdentity: selectedInbox
+            ) else { return }
+            autopilotActions = response.actions
+        } catch {
+            // Triage action logs are supplementary; never surface errors if unavailable or unscoped.
+        }
+    }
+
+    @discardableResult
+    func draftReply(for messageID: String) async -> Draft? {
+        guard let client, canPerformRequests else { return nil }
+        let generation = sessionGeneration
+        let inbox = selectedInbox
+        draftingMessageID = messageID
+        defer {
+            if draftingMessageID == messageID { draftingMessageID = nil }
+        }
+        do {
+            let response = try await client.draftAutopilotReply(messageID: messageID)
+            guard Self.sessionContextIsCurrent(
+                generation: generation,
+                currentGeneration: sessionGeneration,
+                identity: inbox,
+                currentIdentity: selectedInbox
+            ) else { return nil }
+            let applied = Self.applyingAutopilotDraft(response, from: inbox, into: drafts)
+            drafts = applied.drafts
+            await cache.saveDrafts(drafts, endpoint: endpoint, identity: inbox)
+            await loadAutopilotActions(identity: inbox)
+            return applied.draft
+        } catch {
+            guard Self.sessionContextIsCurrent(
+                generation: generation,
+                currentGeneration: sessionGeneration,
+                identity: inbox,
+                currentIdentity: selectedInbox
+            ), !Self.isCancellation(error) else { return nil }
+            recordBackgroundFailure(error)
+            presentError("Couldn’t Draft Reply", Self.friendlyActionErrorMessage(error))
+            return nil
+        }
+    }
+
+    @discardableResult
+    func undoAutopilotAction(_ action: AutopilotAction) async -> Bool {
+        guard let client, canPerformRequests, !action.isUndone else { return false }
+        let generation = sessionGeneration
+        let inbox = selectedInbox
+        undoingActionID = action.id
+        defer {
+            if undoingActionID == action.id { undoingActionID = nil }
+        }
+        do {
+            let result = try await client.undoAutopilotAction(id: action.id)
+            guard result.undone, Self.sessionContextIsCurrent(
+                generation: generation,
+                currentGeneration: sessionGeneration,
+                identity: inbox,
+                currentIdentity: selectedInbox
+            ) else { return false }
+            let timestamp = Date.now.formatted(.iso8601)
+            autopilotActions = Self.markingAutopilotActionUndone(id: action.id, in: autopilotActions, at: timestamp)
+            if action.action == "draft", let draftId = action.draftId {
+                drafts.removeAll { $0.id == draftId }
+                await cache.saveDrafts(drafts, endpoint: endpoint, identity: inbox)
+            }
+            await refresh(mailbox: mailbox, query: search)
+            return true
+        } catch {
+            guard Self.sessionContextIsCurrent(
+                generation: generation,
+                currentGeneration: sessionGeneration,
+                identity: inbox,
+                currentIdentity: selectedInbox
+            ), !Self.isCancellation(error) else { return false }
+            recordBackgroundFailure(error)
+            presentError("Couldn’t Undo Action", Self.friendlyActionErrorMessage(error))
+            return false
+        }
+    }
+
+    static func replyDraft(for messageID: String, in drafts: [Draft]) -> Draft? {
+        drafts
+            .filter { $0.replyToMessageId == messageID }
+            .max { ($0.updatedAt ?? "", $0.id ?? "") < ($1.updatedAt ?? "", $1.id ?? "") }
+    }
+
+    static func autopilotActions(for messageID: String, in actions: [AutopilotAction]) -> [AutopilotAction] {
+        actions
+            .filter { $0.messageId == messageID && !$0.isUndone }
+            .sorted { ($0.createdAt, $0.id) > ($1.createdAt, $1.id) }
+    }
+
+    static func mergingDraft(_ draft: Draft, into drafts: [Draft]) -> [Draft] {
+        var result = drafts
+        if let id = draft.id, let existing = result.firstIndex(where: { $0.id == id }) {
+            result[existing] = draft
+        } else {
+            result.insert(draft, at: 0)
+        }
+        result.sort { ($0.updatedAt ?? "", $0.id ?? "") > ($1.updatedAt ?? "", $1.id ?? "") }
+        return result
+    }
+
+    static func applyingAutopilotDraft(
+        _ response: AutopilotDraftResponse,
+        from identity: String,
+        into drafts: [Draft],
+        now: Date = .now
+    ) -> (draft: Draft?, drafts: [Draft]) {
+        guard response.drafted, let summary = response.draft else { return (nil, drafts) }
+        let draft = Draft(
+            id: summary.id,
+            from: identity,
+            replyToMessageId: response.messageId,
+            to: summary.to,
+            cc: [],
+            bcc: [],
+            subject: summary.subject,
+            text: summary.text,
+            updatedAt: now.formatted(.iso8601)
+        )
+        return (draft, mergingDraft(draft, into: drafts))
+    }
+
+    static func markingAutopilotActionUndone(
+        id: String,
+        in actions: [AutopilotAction],
+        at timestamp: String
+    ) -> [AutopilotAction] {
+        actions.map { action in
+            guard action.id == id else { return action }
+            var updated = action
+            updated.undoneAt = timestamp
+            return updated
         }
     }
 
@@ -1389,7 +1574,10 @@ final class MailStore {
         } else if let cached = await cache.pageSnapshot(for: target, endpoint: endpoint, identity: inbox),
                   sessionGeneration == generation, selectedInbox == inbox {
             messages = cached.value.messages
-            drafts = []
+            if let cachedDrafts = await cache.drafts(endpoint: endpoint, identity: inbox),
+               sessionGeneration == generation, selectedInbox == inbox {
+                drafts = cachedDrafts
+            }
             nextCursor = cached.value.nextCursor
             lastSuccessfulSync = cached.savedAt
             await warmSenderLogoCache(for: cached.value.messages)
@@ -1499,6 +1687,10 @@ final class MailStore {
         refreshTaskKey = nil
         detailRequestGeneration = nil
         contactRequestGeneration = nil
+        autopilotActionsRequestGeneration = nil
+        autopilotActions = []
+        draftingMessageID = nil
+        undoingActionID = nil
         senderLogoRequests.values.forEach { $0.cancel() }
         senderLogoRequests = [:]
         senderLogos = [:]

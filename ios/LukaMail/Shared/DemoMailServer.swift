@@ -90,6 +90,7 @@ final class DemoMailServer: @unchecked Sendable {
     private var details: [MailDetail]
     private var drafts: [Draft]
     private var contacts: [MailContact]
+    private var autopilotActions: [AutopilotAction]
     private var attachmentData: [String: Data]
 
     static let identities = [
@@ -102,6 +103,7 @@ final class DemoMailServer: @unchecked Sendable {
         details = fixtures.details
         drafts = fixtures.drafts
         contacts = fixtures.contacts
+        autopilotActions = fixtures.autopilotActions
         attachmentData = fixtures.attachments
     }
 
@@ -113,6 +115,7 @@ final class DemoMailServer: @unchecked Sendable {
         details = fixtures.details
         drafts = fixtures.drafts
         contacts = fixtures.contacts
+        autopilotActions = fixtures.autopilotActions
         attachmentData = fixtures.attachments
     }
 
@@ -189,6 +192,51 @@ final class DemoMailServer: @unchecked Sendable {
         case ("DELETE", 2, "drafts", let id, _):
             drafts.removeAll { $0.id == id }
             return json(DeletedDraft(deleted: true))
+        case ("GET", 2, "autopilot", "actions", _):
+            let filtered = autopilotActions.filter { $0.identity == nil || $0.identity == identity }
+            return json(AutopilotActionsResponse(actions: filtered, nextBefore: nil))
+        case ("POST", 4, "autopilot", "actions", _):
+            let actionID = route[2]
+            guard route[3] == "undo",
+                  let index = autopilotActions.firstIndex(where: { $0.id == actionID || $0.id.hasPrefix(actionID) }),
+                  !autopilotActions[index].isUndone else {
+                return Response(status: 404)
+            }
+            autopilotActions[index].undoneAt = Date.now.formatted(.iso8601)
+            let action = autopilotActions[index]
+            if action.action == "draft", let draftId = action.draftId {
+                drafts.removeAll { $0.id == draftId }
+            }
+            return json(AutopilotUndoResponse(undone: true, id: action.id, action: action.action, messageId: action.messageId, note: nil))
+        case ("POST", 3, "autopilot", "draft", let id):
+            guard let detail = details.first(where: { $0.id == id && $0.direction == "inbound" }) else {
+                return Response(status: 404)
+            }
+            let draftId = "draft-clef-\(id)"
+            let subject = detail.subject.lowercased().hasPrefix("re:") ? detail.subject : "Re: \(detail.subject)"
+            let to = [detail.sender.address]
+            let text = "Hi \(detail.sender.label),\n\nThanks for the note — I'll review this and follow up shortly.\n\nBest,\nAlex"
+            let created = Draft(
+                id: draftId,
+                from: detail.recipientsIdentity.isEmpty ? Self.identities[0].address : detail.recipientsIdentity,
+                replyToMessageId: detail.id,
+                to: to,
+                cc: [],
+                bcc: [],
+                subject: subject,
+                text: text,
+                updatedAt: Date.now.formatted(.iso8601)
+            )
+            drafts.removeAll { $0.id == draftId }
+            drafts.insert(created, at: 0)
+            let response = AutopilotDraftResponse(
+                drafted: true,
+                messageId: detail.id,
+                draft: AutopilotDraftSummary(id: draftId, subject: subject, text: text, to: to)
+            )
+            var result = json(response)
+            result.status = 201
+            return result
         case ("GET", 1, "contacts", _, _):
             return json(ContactResponse(contacts: contacts.filter { $0.identityAddress == identity }))
         case ("POST", 1, "contacts", _, _):
@@ -268,7 +316,8 @@ private extension MailDetail {
         MailMessage(id: id, threadId: threadId, direction: direction, folder: folder, subject: subject, sender: sender,
                     recipients: recipients, preview: preview, receivedAt: receivedAt, unread: unread, starred: starred,
                     hasAttachments: hasAttachments, attachmentCount: attachmentCount,
-                    storedAttachmentCount: storedAttachmentCount, attachmentsTruncated: attachmentsTruncated, size: size)
+                    storedAttachmentCount: storedAttachmentCount, attachmentsTruncated: attachmentsTruncated, size: size,
+                    spam: spam, triage: triage)
     }
 }
 
@@ -277,6 +326,7 @@ private enum DemoFixtures {
         let details: [MailDetail]
         let drafts: [Draft]
         let contacts: [MailContact]
+        let autopilotActions: [AutopilotAction]
         let attachments: [String: Data]
     }
 
@@ -289,7 +339,7 @@ private enum DemoFixtures {
         func add(_ id: String, folder: String = "inbox", hoursAgo: Double, from sender: MailAddress, to recipients: [MailAddress] = [me],
                  cc: [MailAddress] = [], subject: String, preview: String, text: String? = nil, html: String? = nil,
                  unread: Bool = false, starred: Bool = false, attachments: [MailAttachment] = [], outbound: Bool = false,
-                 thread: String? = nil) {
+                 thread: String? = nil, triage: MessageTriage? = nil) {
             let date = Date.now.addingTimeInterval(-hoursAgo * 3_600).formatted(.iso8601)
             details.append(MailDetail(
                 id: id, threadId: thread ?? id, direction: outbound ? "outbound" : "inbound", folder: folder, subject: subject,
@@ -297,48 +347,57 @@ private enum DemoFixtures {
                 hasAttachments: attachments.contains { $0.disposition == "attachment" },
                 attachmentCount: attachments.count, storedAttachmentCount: attachments.count, attachmentsTruncated: false,
                 size: (html ?? text ?? "").utf8.count, messageId: "<\(id)@demo>", inReplyTo: nil, cc: cc, text: text, html: html,
-                attachments: attachments, thread: [], threadTruncated: false
+                attachments: attachments, thread: [], threadTruncated: false, spam: false, triage: triage
             ))
         }
 
         add("newsletter", hoursAgo: 0.4, from: MailAddress(name: "Swift Weekly", address: "news@swiftweekly.example"),
             subject: "Liquid Glass in Practice — Issue #212",
             preview: "This week: adopting Liquid Glass, scroll edge effects and the new toolbar APIs.",
-            html: newsletterHTML, unread: true)
+            html: newsletterHTML, unread: true,
+            triage: MessageTriage(category: "newsletter", confidence: 0.97, needsReply: false, urgency: 0))
         add("work-reply", hoursAgo: 2, from: MailAddress(name: "Jordan Lee", address: "jordan@example.org"),
             to: [work], cc: [MailAddress(name: "Design Ops", address: "ops@example.org")],
             subject: "Re: Q4 Design Review",
             preview: "Hi Alex, thanks for confirming. The design review starts Monday at 9:00 AM in Room B 204.",
-            html: zimbraHTML, unread: true, starred: true, thread: "work")
+            html: zimbraHTML, unread: true, starred: true, thread: "work",
+            triage: MessageTriage(category: "personal", confidence: 0.94, needsReply: true, urgency: 2))
         add("plain", hoursAgo: 5, from: MailAddress(name: "Sam Patel", address: "sam@example.com"),
             subject: "Re: Server move this weekend",
             preview: "Sounds good. I'll take the backup before we start. See the checklist at https://example.com/checklist",
             text: plainText, attachments: [MailAttachment(id: "att-notes", filename: "migration-notes.txt",
                                                             contentType: "text/plain", contentId: nil, size: 2_418,
-                                                            disposition: "attachment")])
+                                                            disposition: "attachment")],
+            triage: MessageTriage(category: "personal", confidence: 0.91, needsReply: true, urgency: 1))
         add("outlook", hoursAgo: 26, from: MailAddress(name: "Elena Morales", address: "elena.morales@studio.example"),
             subject: "Proposal and schedule",
             preview: "Hi Alex, attached is the proposal we discussed. Please let me know by Friday.",
             html: outlookHTML, starred: true,
             attachments: [MailAttachment(id: "att-offer", filename: "Proposal-2026-114.txt", contentType: "text/plain",
-                                         contentId: nil, size: 48_120, disposition: "attachment")])
+                                         contentId: nil, size: 48_120, disposition: "attachment")],
+            triage: MessageTriage(category: "personal", confidence: 0.96, needsReply: true, urgency: 3))
         add("dark", hoursAgo: 50, from: MailAddress(name: "Nightly Builds", address: "ci@builds.example"),
-            subject: "Build #4821 succeeded", preview: "All 412 tests passed in 3m 12s on main.", html: darkHTML)
+            subject: "Build #4821 succeeded", preview: "All 412 tests passed in 3m 12s on main.", html: darkHTML,
+            triage: MessageTriage(category: "notification", confidence: 0.93, needsReply: false, urgency: 0))
         add("wide-table", hoursAgo: 75, from: MailAddress(name: "Billing", address: "billing@hosting.example"),
             subject: "Your September invoice",
-            preview: "Invoice 2026-09 for 4 services. Total due: $41.80.", html: wideTableHTML, unread: true)
+            preview: "Invoice 2026-09 for 4 services. Total due: $41.80.", html: wideTableHTML, unread: true,
+            triage: MessageTriage(category: "receipt", confidence: 0.92, needsReply: false, urgency: 2))
         add("inline-image", hoursAgo: 120, from: MailAddress(name: "Photo Club", address: "club@photos.example"),
             subject: "Photo of the week", preview: "This week's winner, with the original attached inline.",
             html: inlineImageHTML,
             attachments: [MailAttachment(id: "att-banner", filename: "banner.png", contentType: "image/png",
-                                         contentId: "banner@demo", size: banner.count, disposition: "inline")])
+                                         contentId: "banner@demo", size: banner.count, disposition: "inline")],
+            triage: MessageTriage(category: "newsletter", confidence: 0.88, needsReply: false, urgency: 0))
         add("native-dark", hoursAgo: 200, from: MailAddress(name: "Status Page", address: "status@service.example"),
             subject: "Scheduled maintenance completed",
-            preview: "The maintenance window finished early. All systems are operational.", html: nativeDarkHTML)
+            preview: "The maintenance window finished early. All systems are operational.", html: nativeDarkHTML,
+            triage: MessageTriage(category: "notification", confidence: 0.95, needsReply: false, urgency: 0))
         add("github", hoursAgo: 400, from: MailAddress(name: "GitHub", address: "notifications@github.example"),
             subject: "[lmail] Pull request merged (#87)",
             preview: "Merged #87 into main. Render mail bodies on a light card when they set their own colors.",
-            html: githubHTML)
+            html: githubHTML,
+            triage: MessageTriage(category: "code", confidence: 0.95, needsReply: false, urgency: 1))
 
         add("sent-1", folder: "sent", hoursAgo: 3, from: me, to: [MailAddress(name: "Sam Patel", address: "sam@example.com")],
             subject: "Server move this weekend", preview: "Hi Sam, are you around on Saturday to help move the server?",
@@ -353,11 +412,49 @@ private enum DemoFixtures {
             subject: "Last chance: 50% off", preview: "Only today: half price on everything.", text: "Only today: half price on everything.")
 
         let drafts = [
+            Draft(id: "draft-outlook-reply", from: me.address, replyToMessageId: "outlook",
+                  to: ["elena.morales@studio.example"], cc: [], bcc: [],
+                  subject: "Re: Proposal and schedule",
+                  text: "Hi Elena,\n\nThanks for sending the proposal over. The schedule looks great — I will confirm the final milestone dates by Thursday.\n\nBest,\nAlex",
+                  updatedAt: Date.now.addingTimeInterval(-1_800).formatted(.iso8601)),
             Draft(id: "draft-1", from: me.address, replyToMessageId: nil, to: ["sam@example.com"], cc: [], bcc: [],
                   subject: "Checklist for Saturday", text: "1. Backup\n2. Power down\n3. Move rack",
                   updatedAt: Date.now.addingTimeInterval(-3_600).formatted(.iso8601)),
             Draft(id: "draft-2", from: me.address, replyToMessageId: nil, to: [], cc: [], bcc: [], subject: "",
                   text: "Ideas for the mail app redesign", updatedAt: Date.now.addingTimeInterval(-90_000).formatted(.iso8601)),
+            Draft(id: "draft-work-reply", from: work.address, replyToMessageId: "work-reply",
+                  to: ["jordan@example.org"], cc: [], bcc: [],
+                  subject: "Re: Q4 Design Review",
+                  text: "Hi Jordan,\n\nSounds good — I'll be in Room B 204 at 9:00 AM with my laptop.\n\nBest,\nAlex",
+                  updatedAt: Date.now.addingTimeInterval(-1_200).formatted(.iso8601)),
+        ]
+        let autopilotActions = [
+            AutopilotAction(
+                id: "act-outlook-draft",
+                messageId: "outlook",
+                ruleId: nil,
+                action: "draft",
+                detail: "personal 96%, urgency 3 · reply draft prepared",
+                draftId: "draft-outlook-reply",
+                subject: "Proposal and schedule",
+                sender: MailAddress(name: "Elena Morales", address: "elena.morales@studio.example"),
+                identity: me.address,
+                createdAt: Date.now.addingTimeInterval(-1_800).formatted(.iso8601),
+                undoneAt: nil
+            ),
+            AutopilotAction(
+                id: "act-work-draft",
+                messageId: "work-reply",
+                ruleId: nil,
+                action: "draft",
+                detail: "personal 94%, urgency 2 · reply draft prepared",
+                draftId: "draft-work-reply",
+                subject: "Re: Q4 Design Review",
+                sender: MailAddress(name: "Jordan Lee", address: "jordan@example.org"),
+                identity: work.address,
+                createdAt: Date.now.addingTimeInterval(-1_200).formatted(.iso8601),
+                undoneAt: nil
+            ),
         ]
         let contacts = [
             contact("sam@example.com", name: "Sam Patel", identity: me.address, count: 14),
@@ -367,7 +464,7 @@ private enum DemoFixtures {
             contact("jordan@example.org", name: "Jordan Lee", identity: work.address, count: 3),
         ]
         let notes = Data("Migration checklist\n\n- Back up the database\n- Power down the rack\n- Move and re-cable\n".utf8)
-        return Bundle(details: details, drafts: drafts, contacts: contacts,
+        return Bundle(details: details, drafts: drafts, contacts: contacts, autopilotActions: autopilotActions,
                       attachments: ["att-notes": notes, "att-offer": notes, "att-banner": banner])
     }
 

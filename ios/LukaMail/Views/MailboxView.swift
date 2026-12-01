@@ -171,9 +171,14 @@ enum MailboxSubtitle {
 
 struct MessageRow: View {
     let message: MailMessage
+    @Environment(MailStore.self) private var store
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.editMode) private var editMode
     @ScaledMetric(relativeTo: .body) private var avatarSize: CGFloat = 40
+
+    private var hasReplyDraft: Bool {
+        store.replyDraft(for: message.id) != nil
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -212,6 +217,7 @@ struct MessageRow: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
+                TriageRowBadges(triage: message.triage, hasReplyDraft: hasReplyDraft)
             }
         }
         .padding(.vertical, 4)
@@ -224,7 +230,7 @@ struct MessageRow: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(message.accessibilitySummary)
+        .accessibilityLabel(message.accessibilitySummary(hasReplyDraft: hasReplyDraft))
     }
 
     private var correspondent: some View {

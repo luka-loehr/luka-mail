@@ -179,6 +179,17 @@ actor APIClient {
     func deleteDraft(id: String) async throws {
         let _: DeletedDraft = try await json("v1/drafts/\(encoded(id))", method: "DELETE")
     }
+    func autopilotActions(identity: String, limit: Int = 50, before: String? = nil) async throws -> AutopilotActionsResponse {
+        var items = [URLQueryItem(name: "identity", value: identity), URLQueryItem(name: "limit", value: String(limit))]
+        if let before { items.append(URLQueryItem(name: "before", value: before)) }
+        return try await json("v1/autopilot/actions", query: items)
+    }
+    func undoAutopilotAction(id: String) async throws -> AutopilotUndoResponse {
+        try await json("v1/autopilot/actions/\(encoded(id))/undo", method: "POST")
+    }
+    func draftAutopilotReply(messageID: String) async throws -> AutopilotDraftResponse {
+        try await json("v1/autopilot/draft/\(encoded(messageID))", method: "POST")
+    }
     func send(_ request: SendRequest) async throws -> SentMessage {
         try await json("v1/messages/send", method: "POST", body: request)
     }

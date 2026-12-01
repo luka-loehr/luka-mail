@@ -66,6 +66,111 @@ extension Mailbox {
     }
 }
 
+enum MessageTriagePriority: Equatable, Sendable {
+    case normal
+    case low
+    case high
+    case urgent
+
+    var label: String {
+        switch self {
+        case .normal: "Normal"
+        case .low: "Low Priority"
+        case .high: "High Priority"
+        case .urgent: "Urgent"
+        }
+    }
+
+    var compactLabel: String {
+        switch self {
+        case .normal: ""
+        case .low: "Low"
+        case .high: "High"
+        case .urgent: "Urgent"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .normal: ""
+        case .low: "arrow.down"
+        case .high: "exclamationmark"
+        case .urgent: "exclamationmark.2"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .normal, .low: .secondary
+        case .high: .orange
+        case .urgent: .red
+        }
+    }
+}
+
+extension MessageTriage {
+    var categoryLabel: String {
+        switch category.lowercased() {
+        case "personal": "Personal"
+        case "school": "School"
+        case "agent": "Agent"
+        case "notification": "Notification"
+        case "code": "Code"
+        case "receipt": "Receipt"
+        case "newsletter": "Newsletter"
+        case "spam": "Spam"
+        default: category.capitalized
+        }
+    }
+
+    var categorySymbolName: String {
+        switch category.lowercased() {
+        case "personal": "person"
+        case "school": "graduationcap"
+        case "agent": "cpu"
+        case "notification": "bell"
+        case "code": "chevron.left.forwardslash.chevron.right"
+        case "receipt": "doc.text"
+        case "newsletter": "newspaper"
+        case "spam": "exclamationmark.octagon"
+        default: "tag"
+        }
+    }
+
+    var priority: MessageTriagePriority {
+        switch urgency ?? 0 {
+        case 3...: .urgent
+        case 2: .high
+        case 1: .low
+        default: .normal
+        }
+    }
+
+    var confidencePercent: Int? {
+        guard let confidence else { return nil }
+        return Int((min(max(confidence, 0), 1) * 100).rounded())
+    }
+
+    func reasonSummary(actionDetail: String? = nil) -> String {
+        if let detail = actionDetail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
+            return detail
+        }
+        var parts: [String] = []
+        if let percent = confidencePercent {
+            parts.append("\(categoryLabel) (\(percent)%)")
+        } else {
+            parts.append(categoryLabel)
+        }
+        if priority != .normal {
+            parts.append(priority.label)
+        }
+        if needsReply {
+            parts.append("Needs reply")
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
 extension MailMessage {
     var isOutbound: Bool { direction == "outbound" }
 
@@ -73,9 +178,21 @@ extension MailMessage {
     var correspondent: MailAddress { isOutbound ? recipients.first ?? sender : sender }
 
     var accessibilitySummary: String {
+        accessibilitySummary(hasReplyDraft: false)
+    }
+
+    func accessibilitySummary(hasReplyDraft: Bool) -> String {
         var parts: [String] = []
         if unread { parts.append("Unread") }
         if starred { parts.append("Starred") }
+        if let triage {
+            parts.append(triage.categoryLabel)
+            if triage.priority == .urgent || triage.priority == .high {
+                parts.append(triage.priority.label)
+            }
+            if triage.needsReply { parts.append("Needs reply") }
+        }
+        if hasReplyDraft { parts.append("Reply draft ready") }
         parts.append(isOutbound ? "To \(correspondent.label)" : "From \(correspondent.label)")
         parts.append(displaySubject)
         parts.append(MailDateFormatting.listLabel(for: date))
@@ -312,5 +429,204 @@ struct ConnectionStatusLabel: View {
         if let message = status.message {
             Label(message, systemImage: status.systemImage)
         }
+    }
+}
+
+/// Compact native pill for Clef triage metadata (symbol + text, never color alone).
+struct TriagePill: View {
+    let title: String
+    let systemImage: String
+    var foreground: Color = .secondary
+    var background: Color? = nil
+
+    var body: some View {
+        Label(title, systemImage: systemImage)
+            .font(.caption2.weight(.medium))
+            .labelStyle(.titleAndIcon)
+            .lineLimit(1)
+            .foregroundStyle(foreground)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background {
+                if let background {
+                    Capsule(style: .continuous).fill(background)
+                } else {
+                    Capsule(style: .continuous).fill(.fill.tertiary)
+                }
+            }
+    }
+}
+
+/// Single-line Clef triage and reply-draft indicators shown beneath a message row preview.
+struct TriageRowBadges: View {
+    let triage: MessageTriage?
+    let hasReplyDraft: Bool
+
+    var body: some View {
+        if triage != nil || hasReplyDraft {
+            HStack(spacing: 6) {
+                if let triage {
+                    TriagePill(title: triage.categoryLabel, systemImage: triage.categorySymbolName)
+                    if triage.priority == .urgent || triage.priority == .high {
+                        TriagePill(
+                            title: triage.priority.compactLabel,
+                            systemImage: triage.priority.symbolName,
+                            foreground: triage.priority.tint,
+                            background: triage.priority.tint.opacity(0.14)
+                        )
+                    }
+                }
+                if hasReplyDraft {
+                    TriagePill(
+                        title: "Reply Draft",
+                        systemImage: "doc.text",
+                        foreground: .accentColor,
+                        background: Color.accentColor.opacity(0.14)
+                    )
+                } else if triage?.needsReply == true {
+                    TriagePill(title: "Needs Reply", systemImage: "arrowshape.turn.up.left")
+                }
+            }
+            .padding(.top, 2)
+        }
+    }
+}
+
+/// Clef triage card shown in message detail headers with category, priority, reason, and actions.
+struct TriageDetailCard: View {
+    let triage: MessageTriage?
+    let primaryAction: AutopilotAction?
+    let canDraftReply: Bool
+    let isDrafting: Bool
+    let isUndoing: Bool
+    let onDraftReply: () -> Void
+    let onUndo: (AutopilotAction) -> Void
+
+    var body: some View {
+        if triage != nil || primaryAction != nil {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 6) {
+                    if let triage {
+                        TriagePill(title: triage.categoryLabel, systemImage: triage.categorySymbolName)
+                        if triage.priority != .normal {
+                            TriagePill(
+                                title: triage.priority.label,
+                                systemImage: triage.priority.symbolName,
+                                foreground: triage.priority.tint,
+                                background: triage.priority == .low ? nil : triage.priority.tint.opacity(0.14)
+                            )
+                        }
+                        if triage.needsReply {
+                            TriagePill(title: "Needs Reply", systemImage: "arrowshape.turn.up.left")
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if let primaryAction, !primaryAction.isUndone {
+                        Button {
+                            onUndo(primaryAction)
+                        } label: {
+                            if isUndoing {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("Undo")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isUndoing)
+                    } else if canDraftReply, triage?.needsReply == true {
+                        Button {
+                            onDraftReply()
+                        } label: {
+                            if isDrafting {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Label("Draft Reply", systemImage: "square.and.pencil")
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isDrafting)
+                    }
+                }
+
+                if let reason = reasonText {
+                    Text(reason)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.fill.tertiary, in: .rect(cornerRadius: MailDesign.chipCornerRadius, style: .continuous))
+        }
+    }
+
+    private var reasonText: String? {
+        if let triage {
+            return triage.reasonSummary(actionDetail: primaryAction?.detail)
+        }
+        let detail = primaryAction?.detail.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return detail.isEmpty ? nil : detail
+    }
+}
+
+/// Native card surfacing a saved or Clef-prepared reply draft inside message detail views.
+struct ReplyDraftCard: View {
+    let draft: Draft
+    let onEdit: () -> Void
+    let onDiscard: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Label("Reply Draft", systemImage: "doc.text")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.tint)
+                Spacer(minLength: 4)
+                if let updated = draft.updatedAt.flatMap(MailDate.parse) {
+                    Text(MailDateFormatting.listLabel(for: updated))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if !draft.to.isEmpty {
+                Text("To: \(draft.to.joined(separator: ", "))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Text(previewBody)
+                .font(.subheadline)
+                .foregroundStyle(.primary)
+                .lineLimit(3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 8) {
+                #if os(iOS)
+                Button("Review & Edit", systemImage: "square.and.pencil", action: onEdit)
+                    .buttonStyle(.glassProminent)
+                    .controlSize(.small)
+                #else
+                Button("Review & Edit", systemImage: "square.and.pencil", action: onEdit)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                #endif
+                Button("Discard", systemImage: "trash", role: .destructive, action: onDiscard)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.fill.tertiary, in: .rect(cornerRadius: MailDesign.chipCornerRadius, style: .continuous))
+    }
+
+    private var previewBody: String {
+        let trimmed = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "No message text yet." : trimmed
     }
 }

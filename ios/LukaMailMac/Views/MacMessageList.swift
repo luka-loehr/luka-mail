@@ -174,6 +174,11 @@ struct MacMessageList: View {
 
 private struct MacMessageRow: View {
     let message: MailMessage
+    @Environment(MailStore.self) private var store
+
+    private var hasReplyDraft: Bool {
+        store.replyDraft(for: message.id) != nil
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -207,11 +212,12 @@ private struct MacMessageRow: View {
                 Text(message.preview)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
+                TriageRowBadges(triage: message.triage, hasReplyDraft: hasReplyDraft)
             }
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(message.accessibilitySummary)
+        .accessibilityLabel(message.accessibilitySummary(hasReplyDraft: hasReplyDraft))
     }
 }
 
@@ -234,6 +240,15 @@ private struct MacDraftRow: View {
             Text(draft.subject.isEmpty ? "No Subject" : draft.subject).lineLimit(1)
             if !draft.text.isEmpty {
                 Text(draft.text).foregroundStyle(.secondary).lineLimit(2)
+            }
+            if draft.replyToMessageId != nil {
+                TriagePill(
+                    title: "Reply Draft",
+                    systemImage: "arrowshape.turn.up.left",
+                    foreground: .accentColor,
+                    background: Color.accentColor.opacity(0.14)
+                )
+                .padding(.top, 2)
             }
         }
         .padding(.vertical, 4)

@@ -109,6 +109,28 @@ struct MailAddress: Codable, Hashable, Sendable {
     }
 }
 
+struct MessageTriage: Codable, Hashable, Sendable {
+    let category: String
+    let confidence: Double?
+    let needsReply: Bool
+    let urgency: Int?
+
+    init(category: String, confidence: Double? = nil, needsReply: Bool = false, urgency: Int? = nil) {
+        self.category = category
+        self.confidence = confidence
+        self.needsReply = needsReply
+        self.urgency = urgency
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        category = try container.decode(String.self, forKey: .category)
+        confidence = try container.decodeIfPresent(Double.self, forKey: .confidence)
+        needsReply = try container.decodeIfPresent(Bool.self, forKey: .needsReply) ?? false
+        urgency = try container.decodeIfPresent(Int.self, forKey: .urgency)
+    }
+}
+
 struct MailMessage: Codable, Identifiable, Hashable, Sendable {
     let id: String
     let threadId: String
@@ -127,6 +149,7 @@ struct MailMessage: Codable, Identifiable, Hashable, Sendable {
     let attachmentsTruncated: Bool?
     let size: Int
     var spam: Bool? = nil
+    var triage: MessageTriage? = nil
 
     var displaySubject: String { subject.isEmpty ? "No Subject" : subject }
     var date: Date { MailDate.parse(receivedAt) ?? .distantPast }
@@ -166,9 +189,53 @@ struct MailDetail: Codable, Identifiable, Sendable {
     let attachments: [MailAttachment]
     let thread: [MailMessage]
     let threadTruncated: Bool
+    var spam: Bool? = nil
+    var triage: MessageTriage? = nil
 
     var displaySubject: String { subject.isEmpty ? "No Subject" : subject }
     var date: Date { MailDate.parse(receivedAt) ?? .distantPast }
+}
+
+struct AutopilotAction: Codable, Identifiable, Hashable, Sendable {
+    let id: String
+    let messageId: String
+    let ruleId: String?
+    let action: String
+    let detail: String
+    let draftId: String?
+    let subject: String
+    let sender: MailAddress
+    let identity: String?
+    let createdAt: String
+    var undoneAt: String?
+
+    var isUndone: Bool { undoneAt != nil }
+}
+
+struct AutopilotActionsResponse: Codable, Sendable {
+    let actions: [AutopilotAction]
+    let nextBefore: String?
+}
+
+struct AutopilotUndoResponse: Codable, Sendable {
+    let undone: Bool
+    let id: String
+    let action: String
+    let messageId: String
+    let note: String?
+}
+
+struct AutopilotDraftSummary: Codable, Hashable, Sendable {
+    let id: String
+    let subject: String
+    let text: String
+    let to: [String]
+}
+
+struct AutopilotDraftResponse: Codable, Sendable {
+    let drafted: Bool
+    let messageId: String
+    let draft: AutopilotDraftSummary?
 }
 
 struct MessagePage: Codable, Sendable {
@@ -189,6 +256,7 @@ struct MailSummary: Codable, Sendable {
     let archive: Int
     let trash: Int
     let drafts: Int
+    var spam: Int? = nil
 }
 
 struct MailIdentity: Codable, Identifiable, Hashable, Sendable {
