@@ -168,6 +168,20 @@
       "verify_session": "lmail-lead session 9ce103f8-523d-4541-be37-a1c6ef728de0 of 2026-11-27",
       "verify_run": "runs/20261127-002500-system-audit-whole-codebase-ops-privacy-system-auditor",
       "verify_note": "Verified in code and automated Worker/CLI/Apple test suites in 26f4d72."
+    },
+    {
+      "id": "PASS-20261201-001",
+      "statement": "Hard monthly Cloudflare spend caps (`src/worker/budget.ts`, `migrations/0026_resource_budgets.sql`) enforce atomic D1 `INSERT ... ON CONFLICT DO UPDATE ... WHERE used + excluded.used <= ?` ceilings with a 60-second isolate circuit breaker, fail-closed HTTP 429 and non-retrying queue `ack()`, and 18-month retention; `GET /v1/budget` requires `account:read` on an unrestricted key with strict `YYYY-MM` validation and `Cache-Control: no-store`, synced with OpenAPI 3.1.0, `wrangler.jsonc.example` (`cpu_ms = 30000`), and `lmail budget` terminal sanitization.",
+      "scope": "worker-spend-caps-and-budget-api",
+      "origin_run": "runs/20261201-091500-operations-spend-caps-budget-api-audit-reviewer",
+      "found_by": "lmail-lead",
+      "found_model": "gemini-4-neon-medium",
+      "verify_status": "confirmed",
+      "verify_by": "lmail-lead",
+      "verify_model": "gemini-4-neon-medium",
+      "verify_session": "lmail-lead session b115c4ea-4c96-4da7-8433-d1a76e9245c1 of 2026-12-01",
+      "verify_run": "runs/20261201-091500-operations-spend-caps-budget-api-audit-reviewer",
+      "verify_note": "Verified in code, tests/budget.test.ts, tests/openapi-contract.test.ts, npm run test:all, and Rust CLI cargo test."
     }
   ]
 }

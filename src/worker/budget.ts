@@ -28,6 +28,40 @@ export const MONTHLY_RESOURCE_CAPS = {
 } as const;
 
 export type BudgetResource = keyof typeof MONTHLY_RESOURCE_CAPS;
+export type BudgetResourceUnit = "ops" | "bytes" | "emails" | "requests" | "micro_usd" | "writes";
+
+export const BUDGET_RESOURCE_UNITS: Record<BudgetResource, BudgetResourceUnit> = {
+  r2_class_a: "ops",
+  r2_class_b: "ops",
+  r2_bytes_written: "bytes",
+  queue_ops: "ops",
+  email_sends: "emails",
+  ai_requests: "requests",
+  ai_micro_usd: "micro_usd",
+  worker_requests: "requests",
+  d1_writes: "writes",
+};
+
+export const BUDGET_RESOURCES = Object.keys(MONTHLY_RESOURCE_CAPS) as BudgetResource[];
+export const BUDGET_MONTH_PATTERN = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+export interface BudgetResourceUsage {
+  used: number;
+  limit: number;
+  remaining: number;
+  percent_used: number;
+  unit: BudgetResourceUnit;
+}
+
+export interface MonthlyBudgetReport {
+  month: string;
+  checkedAt: string;
+  resources: Record<BudgetResource, BudgetResourceUsage>;
+}
+
+export function isValidBudgetMonth(month: string): boolean {
+  return BUDGET_MONTH_PATTERN.test(month);
+}
 
 export class ResourceBudgetExceededError extends Error {
   readonly resource: BudgetResource;
@@ -254,6 +288,42 @@ function wrapAi(ai: Ai, env: Pick<Env, "DB">): Ai {
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
+}
+
+export async function getMonthlyBudgetReport(
+  env: Pick<Env, "DB">,
+  month?: string,
+  now = new Date(),
+): Promise<MonthlyBudgetReport> {
+  const targetMonth = month ?? currentBudgetMonth(now);
+  const usedByResource = new Map<string, number>();
+  if (env.DB) {
+    const rows = await env.DB.prepare(
+      "SELECT resource, used FROM resource_usage_monthly WHERE month = ?",
+    ).bind(targetMonth).all<{ resource: string; used: number }>();
+    for (const row of rows.results) {
+      usedByResource.set(row.resource, Math.max(0, Math.floor(Number(row.used) || 0)));
+    }
+  }
+  const resources = {} as Record<BudgetResource, BudgetResourceUsage>;
+  for (const resource of BUDGET_RESOURCES) {
+    const limit = MONTHLY_RESOURCE_CAPS[resource];
+    const used = usedByResource.get(resource) ?? 0;
+    const remaining = Math.max(0, limit - used);
+    const percent_used = limit > 0 ? Math.round((used / limit) * 10_000) / 100 : 0;
+    resources[resource] = {
+      used,
+      limit,
+      remaining,
+      percent_used,
+      unit: BUDGET_RESOURCE_UNITS[resource],
+    };
+  }
+  return {
+    month: targetMonth,
+    checkedAt: now.toISOString(),
+    resources,
+  };
 }
 
 export function withBudgetGuards(env: Env): Env {

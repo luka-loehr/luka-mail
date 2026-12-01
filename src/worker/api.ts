@@ -1,4 +1,4 @@
-import { ResourceBudgetExceededError } from "./budget";
+import { getMonthlyBudgetReport, isValidBudgetMonth, ResourceBudgetExceededError } from "./budget";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
@@ -86,6 +86,17 @@ api.use("*", bodyLimit({ maxSize: MAX_API_BODY_BYTES,
   onError: (c) => c.json({ error: "Request body exceeds 7 MiB", requestId: c.get("requestId") }, 413) }));
 
 api.get("/whoami", requireScope("account:read"), (c) => c.json({ principal: c.get("principal"), owner: c.env.OWNER_EMAIL }));
+
+api.get("/budget", requireScope("account:read"), async (c) => {
+  const monthParam = c.req.query("month");
+  if (monthParam !== undefined && !isValidBudgetMonth(monthParam)) {
+    return apiError(c, 400, "month must be formatted as YYYY-MM");
+  }
+  if (c.get("principal").allowedIdentities !== null) {
+    return apiError(c, 403, "Monthly resource budget telemetry requires an unrestricted key");
+  }
+  return c.json(await getMonthlyBudgetReport(c.env, monthParam));
+});
 
 api.get("/deliverability", requireScope("account:read"), requireScope("addresses:read"), async (c) => {
   const parsed = z.coerce.number().int().min(1).max(168).safeParse(c.req.query("hours") ?? "24");

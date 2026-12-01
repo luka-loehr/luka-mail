@@ -45,6 +45,8 @@ enum Command {
     Health,
     Doctor(DoctorArgs),
     Deliverability(DeliverabilityArgs),
+    #[command(about = "Monthly Cloudflare resource usage versus hard spend caps")]
+    Budget(BudgetArgs),
     Login,
     Logout,
     Whoami,
@@ -198,6 +200,16 @@ struct ExternalSyncArgs {
 struct DeliverabilityArgs {
     #[arg(long, default_value_t = 24, value_parser = clap::value_parser!(u16).range(1..=168), help = "Analytics window in hours (1-168)")]
     hours: u16,
+}
+
+#[derive(Args)]
+struct BudgetArgs {
+    #[arg(
+        long,
+        value_parser = parse_budget_month,
+        help = "UTC calendar month to inspect (YYYY-MM, default current UTC month)"
+    )]
+    month: Option<String>,
 }
 
 #[derive(Args)]
@@ -819,6 +831,22 @@ fn parse_confidence(value: &str) -> Result<f64, String> {
     }
 }
 
+fn parse_budget_month(value: &str) -> Result<String, String> {
+    let bytes = value.as_bytes();
+    if bytes.len() == 7
+        && bytes[4] == b'-'
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+    {
+        if let Ok(month) = value[5..7].parse::<u8>() {
+            if (1..=12).contains(&month) {
+                return Ok(value.to_owned());
+            }
+        }
+    }
+    Err("expected a UTC month formatted as YYYY-MM (e.g. 2026-12)".to_owned())
+}
+
 fn main() {
     if let Err(error) = run() {
         // `lmail … | head` closing the pipe is not a failure.
@@ -877,6 +905,17 @@ fn run() -> Result<()> {
                 bail!("deliverability found unhealthy checks");
             }
             Ok(())
+        }
+        Command::Budget(args) => {
+            let api = Api::new(&endpoint, &cli.profile, true, cli.confirm_admin)?;
+            let value = execute_budget(&api, args)?;
+            if cli.json {
+                print_value(&value, true)
+            } else {
+                let mut out = io::stdout().lock();
+                write!(out, "{}", format_budget_report(&value))?;
+                Ok(())
+            }
         }
         Command::Mail(MailCommand::Watch(args)) => {
             let api = Api::new(&endpoint, &cli.profile, true, cli.confirm_admin)?;
@@ -1083,10 +1122,96 @@ fn execute_authenticated(api: &Api, command: Command) -> Result<Value> {
         Command::Health
         | Command::Doctor(_)
         | Command::Deliverability(_)
+        | Command::Budget(_)
         | Command::Login
         | Command::Logout
         | Command::External(_) => unreachable!(),
     }
+}
+
+fn execute_budget(api: &Api, args: BudgetArgs) -> Result<Value> {
+    match args.month {
+        Some(month) => api.json(
+            Method::GET,
+            &format!("/v1/budget?month={}", urlencoding::encode(&month)),
+            None,
+        ),
+        None => api.json(Method::GET, "/v1/budget", None),
+    }
+}
+
+const BUDGET_RESOURCE_ORDER: &[&str] = &[
+    "r2_class_a",
+    "r2_class_b",
+    "r2_bytes_written",
+    "queue_ops",
+    "email_sends",
+    "ai_requests",
+    "ai_micro_usd",
+    "worker_requests",
+    "d1_writes",
+];
+
+fn format_budget_report(value: &Value) -> String {
+    use std::fmt::Write as _;
+
+    let month = sanitize_terminal_text(
+        value
+            .get("month")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown"),
+    );
+    let checked_at = value
+        .get("checkedAt")
+        .and_then(Value::as_str)
+        .map(sanitize_terminal_text);
+    let mut out = String::new();
+    match checked_at {
+        Some(ts) if !ts.is_empty() => {
+            let _ = writeln!(out, "Monthly budget for {month} (checked {ts})");
+        }
+        _ => {
+            let _ = writeln!(out, "Monthly budget for {month}");
+        }
+    }
+    let _ = writeln!(
+        out,
+        "{:<18} {:>14} {:>14} {:>14} {:>8}  UNIT",
+        "RESOURCE", "USED", "LIMIT", "REMAINING", "USED%"
+    );
+    if let Some(resources) = value.get("resources").and_then(Value::as_object) {
+        let mut keys: Vec<&str> = BUDGET_RESOURCE_ORDER
+            .iter()
+            .copied()
+            .filter(|name| resources.contains_key(*name))
+            .collect();
+        for key in resources.keys() {
+            if !keys.contains(&key.as_str()) {
+                keys.push(key.as_str());
+            }
+        }
+        for name in keys {
+            if let Some(entry) = resources.get(name).and_then(Value::as_object) {
+                let used = entry.get("used").and_then(Value::as_u64).unwrap_or(0);
+                let limit = entry.get("limit").and_then(Value::as_u64).unwrap_or(0);
+                let remaining = entry.get("remaining").and_then(Value::as_u64).unwrap_or(0);
+                let percent = entry
+                    .get("percent_used")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let unit = sanitize_terminal_text(
+                    entry.get("unit").and_then(Value::as_str).unwrap_or(""),
+                );
+                let safe_name = sanitize_terminal_text(name);
+                let _ = writeln!(
+                    out,
+                    "{:<18} {:>14} {:>14} {:>14} {:>7.2}%  {}",
+                    safe_name, used, limit, remaining, percent, unit
+                );
+            }
+        }
+    }
+    out
 }
 
 fn execute_autopilot(api: &Api, command: AutopilotCommand) -> Result<Value> {
@@ -2710,5 +2835,74 @@ mod tests {
         assert!(json_escaped.contains("\\u202e"));
         assert!(!json_escaped.contains('\u{009b}'));
         assert!(!json_escaped.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn parses_budget_command_and_validates_month() {
+        let cli = Cli::try_parse_from(["lmail", "budget"]).expect("budget should parse");
+        assert!(!cli.json);
+        let Command::Budget(args) = cli.command else {
+            panic!("expected budget command")
+        };
+        assert_eq!(args.month, None);
+
+        let cli = Cli::try_parse_from(["lmail", "budget", "--month", "2026-12", "--json"])
+            .expect("budget with month and json should parse");
+        assert!(cli.json);
+        let Command::Budget(args) = cli.command else {
+            panic!("expected budget command")
+        };
+        assert_eq!(args.month.as_deref(), Some("2026-12"));
+
+        let cli = Cli::try_parse_from(["lmail", "--json", "budget", "--month", "2026-01"])
+            .expect("global --json before budget should parse");
+        assert!(cli.json);
+        let Command::Budget(args) = cli.command else {
+            panic!("expected budget command")
+        };
+        assert_eq!(args.month.as_deref(), Some("2026-01"));
+
+        for invalid in ["2026-00", "2026-13", "2026-1", "26-12", "2026-12-01", "not-a-month"] {
+            assert!(
+                Cli::try_parse_from(["lmail", "budget", "--month", invalid]).is_err(),
+                "expected invalid month {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn formats_budget_report_with_all_resources_and_sanitization() {
+        let payload = json!({
+            "month": "2026-12",
+            "checkedAt": "2026-12-01T09:00:00.000Z",
+            "resources": {
+                "r2_class_a": { "used": 120, "limit": 500000, "remaining": 499880, "percent_used": 0.02, "unit": "ops" },
+                "r2_class_b": { "used": 340, "limit": 2000000, "remaining": 1999660, "percent_used": 0.02, "unit": "ops" },
+                "r2_bytes_written": { "used": 1024, "limit": 10737418240u64, "remaining": 10737417216u64, "percent_used": 0.0, "unit": "bytes" },
+                "queue_ops": { "used": 50, "limit": 250000, "remaining": 249950, "percent_used": 0.02, "unit": "ops" },
+                "email_sends": { "used": 12, "limit": 5000, "remaining": 4988, "percent_used": 0.24, "unit": "emails" },
+                "ai_requests": { "used": 80, "limit": 50000, "remaining": 49920, "percent_used": 0.16, "unit": "requests" },
+                "ai_micro_usd": { "used": 25000, "limit": 5000000, "remaining": 4975000, "percent_used": 0.5, "unit": "micro_usd" },
+                "worker_requests": { "used": 4200, "limit": 2000000, "remaining": 1995800, "percent_used": 0.21, "unit": "requests" },
+                "d1_writes": { "used": 900, "limit": 500000, "remaining": 499100, "percent_used": 0.18, "unit": "writes" }
+            }
+        });
+        let rendered = format_budget_report(&payload);
+        assert!(rendered.contains("Monthly budget for 2026-12 (checked 2026-12-01T09:00:00.000Z)"));
+        for resource in BUDGET_RESOURCE_ORDER {
+            assert!(rendered.contains(resource), "missing resource {resource}");
+        }
+        assert!(rendered.contains("0.50%"));
+        assert!(rendered.contains("micro_usd"));
+
+        let hostile = json!({
+            "month": "2026-12\x1b[31m",
+            "resources": {
+                "email_sends": { "used": 1, "limit": 5000, "remaining": 4999, "percent_used": 0.02, "unit": "emails\u{202e}" }
+            }
+        });
+        let safe = format_budget_report(&hostile);
+        assert!(!safe.contains('\x1b'));
+        assert!(!safe.contains('\u{202e}'));
     }
 }

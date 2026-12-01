@@ -1242,6 +1242,116 @@
           }
         }
       },
+      "BudgetResourceUsage": {
+        "type": "object",
+        "required": [
+          "used",
+          "limit",
+          "remaining",
+          "percent_used",
+          "unit"
+        ],
+        "description": "Monthly usage and hard software-enforced cap for a single Cloudflare resource.",
+        "properties": {
+          "used": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Recorded usage for the requested UTC month."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Hard monthly cap configured in `src/worker/budget.ts`."
+          },
+          "remaining": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Remaining capacity before the cap trips (`max(0, limit - used)`)."
+          },
+          "percent_used": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Percentage of the monthly cap consumed, rounded to two decimal places."
+          },
+          "unit": {
+            "type": "string",
+            "enum": [
+              "ops",
+              "bytes",
+              "emails",
+              "requests",
+              "micro_usd",
+              "writes"
+            ],
+            "description": "Measurement unit for `used`, `limit`, and `remaining`."
+          }
+        }
+      },
+      "MonthlyBudgetReport": {
+        "type": "object",
+        "required": [
+          "month",
+          "checkedAt",
+          "resources"
+        ],
+        "description": "Monthly Cloudflare resource usage versus hard spend caps.",
+        "properties": {
+          "month": {
+            "type": "string",
+            "pattern": "^\\d{4}-(0[1-9]|1[0-2])$",
+            "description": "UTC calendar month (`YYYY-MM`) evaluated in this report."
+          },
+          "checkedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "ISO 8601 timestamp when the report was generated."
+          },
+          "resources": {
+            "type": "object",
+            "required": [
+              "r2_class_a",
+              "r2_class_b",
+              "r2_bytes_written",
+              "queue_ops",
+              "email_sends",
+              "ai_requests",
+              "ai_micro_usd",
+              "worker_requests",
+              "d1_writes"
+            ],
+            "description": "Per-resource monthly usage and hard cap counters.",
+            "properties": {
+              "r2_class_a": {
+                "$ref": "#/components/schemas/BudgetResourceUsage"
+              },
+              "r2_class_b": {
+                "$ref": "#/components/schemas/BudgetResourceUsage"
+              },
+              "r2_bytes_written": {
+                "$ref": "#/components/schemas/BudgetResourceUsage"
+              },
+              "queue_ops": {
+                "$ref": "#/components/schemas/BudgetResourceUsage"
+              },
+              "email_sends": {
+                "$ref": "#/components/schemas/BudgetResourceUsage"
+              },
+              "ai_requests": {
+                "$ref": "#/components/schemas/BudgetResourceUsage"
+              },
+              "ai_micro_usd": {
+                "$ref": "#/components/schemas/BudgetResourceUsage"
+              },
+              "worker_requests": {
+                "$ref": "#/components/schemas/BudgetResourceUsage"
+              },
+              "d1_writes": {
+                "$ref": "#/components/schemas/BudgetResourceUsage"
+              }
+            }
+          }
+        }
+      },
       "SendOutcome": {
         "type": "object",
         "required": [
@@ -2326,6 +2436,134 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          }
+        }
+      }
+    },
+    "/v1/budget": {
+      "get": {
+        "operationId": "getMonthlyBudget",
+        "tags": [
+          "Account"
+        ],
+        "summary": "Inspect monthly Cloudflare resource usage and hard caps",
+        "description": "Returns read-only monthly usage counters versus hard software-enforced caps across R2, Queues, Email Service, Workers AI, Worker requests, and D1 writes for the requested UTC month (`account:read`, unrestricted key).",
+        "security": [
+          {
+            "BearerApiKey": []
+          },
+          {
+            "NativeSession": []
+          },
+          {
+            "WebSessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "month",
+            "in": "query",
+            "required": false,
+            "description": "Optional UTC calendar month formatted as `YYYY-MM` (defaults to the current UTC month).",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\d{4}-(0[1-9]|1[0-2])$",
+              "description": "UTC calendar month (`YYYY-MM`)."
+            },
+            "example": "2026-12"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Monthly resource usage and hard cap counters.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MonthlyBudgetReport"
+                },
+                "example": {
+                  "month": "2026-12",
+                  "checkedAt": "2026-12-01T09:00:00.000Z",
+                  "resources": {
+                    "r2_class_a": {
+                      "used": 120,
+                      "limit": 500000,
+                      "remaining": 499880,
+                      "percent_used": 0.02,
+                      "unit": "ops"
+                    },
+                    "r2_class_b": {
+                      "used": 340,
+                      "limit": 2000000,
+                      "remaining": 1999660,
+                      "percent_used": 0.02,
+                      "unit": "ops"
+                    },
+                    "r2_bytes_written": {
+                      "used": 1048576,
+                      "limit": 10737418240,
+                      "remaining": 10736369664,
+                      "percent_used": 0.01,
+                      "unit": "bytes"
+                    },
+                    "queue_ops": {
+                      "used": 50,
+                      "limit": 250000,
+                      "remaining": 249950,
+                      "percent_used": 0.02,
+                      "unit": "ops"
+                    },
+                    "email_sends": {
+                      "used": 12,
+                      "limit": 5000,
+                      "remaining": 4988,
+                      "percent_used": 0.24,
+                      "unit": "emails"
+                    },
+                    "ai_requests": {
+                      "used": 80,
+                      "limit": 50000,
+                      "remaining": 49920,
+                      "percent_used": 0.16,
+                      "unit": "requests"
+                    },
+                    "ai_micro_usd": {
+                      "used": 25000,
+                      "limit": 5000000,
+                      "remaining": 4975000,
+                      "percent_used": 0.5,
+                      "unit": "micro_usd"
+                    },
+                    "worker_requests": {
+                      "used": 4200,
+                      "limit": 2000000,
+                      "remaining": 1995800,
+                      "percent_used": 0.21,
+                      "unit": "requests"
+                    },
+                    "d1_writes": {
+                      "used": 900,
+                      "limit": 500000,
+                      "remaining": 499100,
+                      "percent_used": 0.18,
+                      "unit": "writes"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"

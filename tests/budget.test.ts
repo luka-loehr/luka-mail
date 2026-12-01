@@ -1,13 +1,17 @@
-import { env } from "cloudflare:workers";
+import { env, exports as workerExports } from "cloudflare:workers";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { issueApiKey } from "../src/worker/auth";
 import {
   assertMonthlyBudgetAvailable,
+  BUDGET_RESOURCE_UNITS,
+  BUDGET_RESOURCES,
   consumeMonthlyBudget,
   currentBudgetMonth,
   MONTHLY_RESOURCE_CAPS,
   resetBudgetIsolateStateForTests,
   ResourceBudgetExceededError,
   withBudgetGuards,
+  type MonthlyBudgetReport,
 } from "../src/worker/budget";
 import worker from "../src/worker/index";
 import { runMaintenance } from "../src/worker/maintenance";
@@ -142,5 +146,99 @@ describe("hard monthly resource spend caps", () => {
     const row = await env.DB.prepare("SELECT status FROM messages WHERE id = ?").bind(oldId).first<{ status: string }>();
     expect(row?.status).toBe("failed");
     await env.DB.prepare("DELETE FROM messages WHERE id = ?").bind(oldId).run();
+  });
+});
+
+describe("GET /v1/budget", () => {
+  beforeEach(async () => {
+    resetBudgetIsolateStateForTests();
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM resource_usage_monthly"),
+      env.DB.prepare("DELETE FROM audit_logs"),
+      env.DB.prepare("DELETE FROM api_keys"),
+    ]);
+  });
+
+  function callBudget(path: string, token?: string): Promise<Response> {
+    const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+    return workerExports.default.fetch(new Request(`https://mail.example.com${path}`, { headers }));
+  }
+
+  it("enforces authentication, account:read scope, unrestricted key access, and month validation", async () => {
+    expect((await callBudget("/v1/budget")).status).toBe(401);
+
+    const noScope = await issueApiKey(env as unknown as Env, "mail-only", ["mail:read"], null, null, "test");
+    expect((await callBudget("/v1/budget", noScope.token)).status).toBe(403);
+
+    const restricted = await issueApiKey(env as unknown as Env, "restricted", ["account:read"], ["owner@example.com"], null, "test");
+    expect((await callBudget("/v1/budget", restricted.token)).status).toBe(403);
+
+    const unrestricted = await issueApiKey(env as unknown as Env, "admin-read", ["account:read"], null, null, "test");
+    for (const invalid of ["2026-00", "2026-13", "2026-1", "26-12", "2026-12-01", "not-a-month"]) {
+      const res = await callBudget(`/v1/budget?month=${encodeURIComponent(invalid)}`, unrestricted.token);
+      expect(res.status, `month=${invalid}`).toBe(400);
+      expect(await res.json()).toMatchObject({ code: "invalid_request", retryable: false });
+    }
+  });
+
+  it("returns all tracked resources for current UTC month and explicit ?month=YYYY-MM", async () => {
+    const currentMonth = currentBudgetMonth();
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO resource_usage_monthly (month, resource, used) VALUES (?, 'email_sends', 250)").bind(currentMonth),
+      env.DB.prepare("INSERT INTO resource_usage_monthly (month, resource, used) VALUES (?, 'ai_micro_usd', 1250000)").bind(currentMonth),
+      env.DB.prepare("INSERT INTO resource_usage_monthly (month, resource, used) VALUES (?, 'unknown_legacy_counter', 999)").bind(currentMonth),
+      env.DB.prepare("INSERT INTO resource_usage_monthly (month, resource, used) VALUES ('2025-06', 'r2_class_a', 50000)").bind(),
+      env.DB.prepare("INSERT INTO resource_usage_monthly (month, resource, used) VALUES ('2025-06', 'd1_writes', 500000)").bind(),
+    ]);
+
+    const unrestricted = await issueApiKey(env as unknown as Env, "budget-reader", ["account:read"], null, null, "test");
+
+    const currentRes = await callBudget("/v1/budget", unrestricted.token);
+    expect(currentRes.status).toBe(200);
+    expect(currentRes.headers.get("cache-control")).toBe("no-store");
+    const currentBody = await currentRes.json<MonthlyBudgetReport>();
+    expect(currentBody.month).toBe(currentMonth);
+    expect(Object.keys(currentBody.resources).sort()).toEqual([...BUDGET_RESOURCES].sort());
+    expect(currentBody.resources.email_sends).toEqual({
+      used: 250,
+      limit: MONTHLY_RESOURCE_CAPS.email_sends,
+      remaining: MONTHLY_RESOURCE_CAPS.email_sends - 250,
+      percent_used: 5,
+      unit: BUDGET_RESOURCE_UNITS.email_sends,
+    });
+    expect(currentBody.resources.ai_micro_usd).toEqual({
+      used: 1_250_000,
+      limit: MONTHLY_RESOURCE_CAPS.ai_micro_usd,
+      remaining: MONTHLY_RESOURCE_CAPS.ai_micro_usd - 1_250_000,
+      percent_used: 25,
+      unit: "micro_usd",
+    });
+    expect(currentBody.resources.r2_class_a).toEqual({
+      used: 0,
+      limit: MONTHLY_RESOURCE_CAPS.r2_class_a,
+      remaining: MONTHLY_RESOURCE_CAPS.r2_class_a,
+      percent_used: 0,
+      unit: "ops",
+    });
+
+    const pastRes = await callBudget("/v1/budget?month=2025-06", unrestricted.token);
+    expect(pastRes.status).toBe(200);
+    const pastBody = await pastRes.json<MonthlyBudgetReport>();
+    expect(pastBody.month).toBe("2025-06");
+    expect(pastBody.resources.r2_class_a).toEqual({
+      used: 50_000,
+      limit: MONTHLY_RESOURCE_CAPS.r2_class_a,
+      remaining: MONTHLY_RESOURCE_CAPS.r2_class_a - 50_000,
+      percent_used: 10,
+      unit: "ops",
+    });
+    expect(pastBody.resources.d1_writes).toEqual({
+      used: 500_000,
+      limit: MONTHLY_RESOURCE_CAPS.d1_writes,
+      remaining: 0,
+      percent_used: 100,
+      unit: "writes",
+    });
+    expect(pastBody.resources.email_sends.used).toBe(0);
   });
 });
