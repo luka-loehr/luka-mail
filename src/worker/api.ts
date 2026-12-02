@@ -1,4 +1,4 @@
-import { getMonthlyBudgetReport, isValidBudgetMonth, ResourceBudgetExceededError } from "./budget";
+import { consumeMonthlyBudget, getMonthlyBudgetReport, isValidBudgetMonth, ResourceBudgetExceededError } from "./budget";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
@@ -40,6 +40,10 @@ type DraftRow = { id: string; identity_address: string; reply_to_message_id: str
 type SnapshotDatabaseRow = MessageRow | DraftRow | IdentityRow | MailSummaryRow | { revision: number };
 type MailboxChangeRow = { revision: number; entity_kind: "message" | "draft"; entity_id: string;
   operation: "upsert" | "delete"; thread_id: string | null; previous_folder: string | null; payload_json: string | null };
+type SelectionMode = "all" | "duplicates" | "thread-earlier";
+type SelectionRow = { id: string; key_id: string; name: string | null; identity_address: string; folder: string;
+  query: string; mode: SelectionMode; selected_count: number; retained_count: number; created_at: string; expires_at: string };
+type SelectionItemRow = { message_id: string; identity_address: string; original_folder: string; retained: number; ordinal: number };
 const requireAdminConfirmation: MiddlewareHandler<{ Bindings: Env; Variables: ApiVariables }> = async (c, next) => {
   if (c.req.header("X-Admin-Confirmation") !== "user-approved") {
     return c.json({ error: "Explicit user confirmation is required for this administrative mutation", requestId: c.get("requestId") }, 428);
@@ -78,6 +82,18 @@ const pushDeviceSchema = z.object({
 const externalSyncSchema = z.object({
   identity: emailAddress.nullish().transform((value) => value ?? undefined),
   maxMessages: z.number().int().min(1).max(200).default(40),
+});
+const mailSelectionSchema = z.object({
+  identity: emailAddress,
+  folder: z.enum(["inbox", "sent", "archive", "trash", "starred", "all", "spam"]).default("inbox"),
+  query: z.string().max(50).default("")
+    .refine((value) => new TextEncoder().encode(value.trim()).byteLength <= 50, "Query exceeds 50 bytes"),
+  mode: z.enum(["all", "duplicates", "thread-earlier"]).default("all"),
+  name: z.string().trim().min(1).max(64).regex(/^[A-Za-z0-9._-]+$/).nullish().transform((value) => value ?? undefined),
+  limit: z.number().int().min(1).max(100).default(100),
+});
+const mailSelectionTrashSchema = z.object({
+  confirm: z.string().uuid(),
 });
 
 api.use("*", requireApiKey);
@@ -509,6 +525,86 @@ api.patch("/messages/:id", requireScope("mail:write"), async (c) => {
     WHERE id = ? AND status = 'ready' AND ${access.sql}`).bind(...bindings, c.req.param("id"), ...access.bindings).run();
   if (!result.meta.changes) return apiError(c, 404, "Message not found");
   return c.json({ updated: true });
+});
+
+api.post("/mail-selections", requireScope("mail:read"), async (c) => {
+  const input = mailSelectionSchema.safeParse(await c.req.json().catch(() => null));
+  if (!input.success) return apiError(c, 400, "Invalid selection request", input.error.flatten());
+  if (!canAccessIdentity(c, input.data.identity)) return apiError(c, 403, "Identity is outside this key's access policy");
+  const query = input.data.query.trim();
+  const access = { sql: "identity_address = ?", bindings: [input.data.identity] };
+  const result = await messageListStatement(c.env, access, {
+    folder: input.data.folder,
+    query,
+    limit: input.data.limit,
+    cursor: decodeCursor(undefined),
+  }).all<MessageRow>();
+  const candidates = result.results.slice(0, input.data.limit);
+  const { selected, retained } = reviewedSelection(candidates, input.data.mode);
+  await consumeMonthlyBudget(c.env, "d1_writes", 1 + selected.length + retained.length);
+  const id = crypto.randomUUID();
+  const principal = c.get("principal");
+  const statements: D1PreparedStatement[] = [
+    c.env.DB.prepare("DELETE FROM mail_selections WHERE datetime(expires_at) <= datetime('now')"),
+  ];
+  if (input.data.name) {
+    statements.push(c.env.DB.prepare("DELETE FROM mail_selections WHERE key_id = ? AND name = ?")
+      .bind(principal.keyId, input.data.name));
+  }
+  statements.push(c.env.DB.prepare(`INSERT INTO mail_selections
+    (id, key_id, name, identity_address, folder, query, mode, selected_count, retained_count, expires_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', '+24 hours'))`)
+    .bind(id, principal.keyId, input.data.name ?? null, input.data.identity, input.data.folder,
+      query, input.data.mode, selected.length, retained.length));
+  [...selected.map((message) => ({ message, retained: 0 })), ...retained.map((message) => ({ message, retained: 1 }))]
+    .forEach(({ message, retained: isRetained }, ordinal) => {
+      statements.push(c.env.DB.prepare(`INSERT INTO mail_selection_items
+        (selection_id, message_id, identity_address, original_folder, retained, ordinal) VALUES (?, ?, ?, ?, ?, ?)`)
+        .bind(id, message.id, input.data.identity, message.folder, isRetained, ordinal));
+    });
+  await c.env.DB.batch(statements);
+  return privateJson(c, await selectionResponse(id, input.data.name ?? null, input.data.identity, input.data.folder,
+    query, input.data.mode, selected, retained));
+});
+
+api.get("/mail-selections/:selection", requireScope("mail:read"), async (c) => {
+  const selection = await loadSelection(c, c.req.param("selection"));
+  if (!selection) return apiError(c, 404, "Selection not found or expired");
+  const items = await selectionItems(c.env, selection.id);
+  return privateJson(c, { selection: publicSelection(selection), items });
+});
+
+api.post("/mail-selections/:selection/trash", requireScope("mail:write"), async (c) => {
+  const selection = await loadSelection(c, c.req.param("selection"));
+  if (!selection) return apiError(c, 404, "Selection not found or expired");
+  const input = mailSelectionTrashSchema.safeParse(await c.req.json().catch(() => null));
+  if (!input.success || input.data.confirm !== selection.id) {
+    return apiError(c, 428, `Explicit confirmation required: pass selection id ${selection.id}`);
+  }
+  const items = (await selectionItems(c.env, selection.id)).filter((item) => !item.retained);
+  if (items.length > 0) {
+    await consumeMonthlyBudget(c.env, "d1_writes", items.length);
+  }
+  const results = items.length === 0 ? [] : await c.env.DB.batch(items.map((item) => c.env.DB.prepare(`UPDATE messages
+    SET folder = 'trash', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND identity_address = ?
+      AND folder = ? AND status = 'ready'`).bind(item.id, selection.identity_address, item.originalFolder)));
+  const exceptions = items.flatMap((item, index) => (results[index]?.meta.changes ? [] : [{
+    id: item.id,
+    reason: "message state changed after review; no action taken",
+  }]));
+  const moved = results.filter((result) => result.meta.changes > 0).length;
+  return privateJson(c, {
+    receipt: {
+      selectionId: selection.id,
+      identity: selection.identity_address,
+      action: "trash",
+      moved,
+      skipped: items.length - moved,
+      retained: selection.retained_count,
+      exceptions,
+      completedAt: new Date().toISOString(),
+    },
+  });
 });
 
 api.get("/attachments/:id", requireScope("mail:read"), async (c) => {
@@ -1071,6 +1167,84 @@ function publicMessage(row: MessageRow) {
       needsReply: (row.triage_needs_reply ?? 0) >= 0.5, urgency: row.triage_urgency ?? null } : null };
 }
 
+function duplicateKey(row: MessageRow): string {
+  return [row.sender_address.trim().toLowerCase(), row.subject.trim().toLowerCase(), row.received_at, row.preview.trim()].join("\u0000");
+}
+function reviewedSelection(messages: MessageRow[], mode: SelectionMode): { selected: MessageRow[]; retained: MessageRow[] } {
+  if (mode === "all") return { selected: messages, retained: [] };
+  const groups = new Map<string, MessageRow[]>();
+  for (const message of messages) {
+    const key = mode === "duplicates" ? duplicateKey(message) : message.thread_id;
+    groups.set(key, [...(groups.get(key) ?? []), message]);
+  }
+  const selected: MessageRow[] = [];
+  const retained: MessageRow[] = [];
+  for (const group of groups.values()) {
+    const ordered = [...group].sort((a, b) => b.received_at.localeCompare(a.received_at) || b.id.localeCompare(a.id));
+    if (mode === "duplicates" && ordered.length < 2) continue;
+    retained.push(ordered[0]!);
+    selected.push(...ordered.slice(1));
+  }
+  return { selected, retained };
+}
+async function selectionResponse(id: string, name: string | null, identity: string, folder: string, query: string,
+  mode: SelectionMode, selected: MessageRow[], retained: MessageRow[]) {
+  const expose = async (message: MessageRow) => ({
+    ...publicMessage(message),
+    identityAddress: identity,
+    contentFingerprint: await sha256(message.preview.trim()),
+  });
+  return {
+    selection: {
+      id,
+      name,
+      identity,
+      folder,
+      query,
+      mode,
+      selectedCount: selected.length,
+      retainedCount: retained.length,
+      expiresInHours: 24,
+    },
+    selected: await Promise.all(selected.map(expose)),
+    retained: await Promise.all(retained.map(expose)),
+    duplicateCriteria: ["sender", "subject", "timestamp", "contentFingerprint"],
+    dryRun: true,
+    confirmation: { required: true, value: id },
+  };
+}
+function publicSelection(row: SelectionRow) {
+  return {
+    id: row.id,
+    name: row.name,
+    identity: row.identity_address,
+    folder: row.folder,
+    query: row.query,
+    mode: row.mode,
+    selectedCount: row.selected_count,
+    retainedCount: row.retained_count,
+    createdAt: row.created_at,
+    expiresAt: row.expires_at,
+  };
+}
+async function loadSelection(c: Context<{ Bindings: Env; Variables: ApiVariables }>, value: string): Promise<SelectionRow | null> {
+  if (!value || value.length > 64) return null;
+  const principal = c.get("principal");
+  const row = await c.env.DB.prepare(`SELECT * FROM mail_selections WHERE key_id = ? AND (id = ? OR name = ?)
+    AND datetime(expires_at) > datetime('now') LIMIT 1`).bind(principal.keyId, value, value).first<SelectionRow>();
+  return row && canAccessIdentity(c, row.identity_address) ? row : null;
+}
+async function selectionItems(env: Env, selectionId: string) {
+  const rows = await env.DB.prepare(`SELECT message_id, identity_address, original_folder, retained, ordinal
+    FROM mail_selection_items WHERE selection_id = ? ORDER BY ordinal`).bind(selectionId).all<SelectionItemRow>();
+  return rows.results.map((row) => ({
+    id: row.message_id,
+    identity: row.identity_address,
+    originalFolder: row.original_folder,
+    retained: Boolean(row.retained),
+  }));
+}
+
 function publicRule(row: RuleRow) {
   return { id: row.id, category: row.category, action: row.action, identity: row.identity_address, senderMatch: row.sender_match,
     maxUrgency: row.max_urgency, minConfidence: row.min_confidence, enabled: Boolean(row.enabled), createdAt: row.created_at,
@@ -1288,10 +1462,10 @@ function isIdentityRow(row: SnapshotDatabaseRow): row is IdentityRow { return "z
 function isAttachmentRow(row: AttachmentRow | MessageRow): row is AttachmentRow {
   return "filename" in row && "content_type" in row && "disposition" in row;
 }
-function apiError(c: Context<{ Bindings: Env; Variables: ApiVariables }>, status: 400 | 401 | 403 | 404 | 409 | 413 | 429 | 500, error: string, details?: unknown): Response {
+function apiError(c: Context<{ Bindings: Env; Variables: ApiVariables }>, status: 400 | 401 | 403 | 404 | 409 | 413 | 428 | 429 | 500, error: string, details?: unknown): Response {
   const code = status === 401 ? "unauthorized" : status === 403 ? "forbidden" : status === 404 ? "not_found"
-    : status === 409 ? "conflict" : status === 413 ? "payload_too_large" : status === 429 ? "rate_limited"
-      : status === 500 ? "internal_error" : "invalid_request";
+    : status === 409 ? "conflict" : status === 413 ? "payload_too_large" : status === 428 ? "precondition_required"
+      : status === 429 ? "rate_limited" : status === 500 ? "internal_error" : "invalid_request";
   if (status === 429) c.header("Retry-After", "60");
   return c.json({ error, code, retryable: status === 429 || status === 500,
     ...(details === undefined ? {} : { details }), requestId: c.get("requestId") }, status);

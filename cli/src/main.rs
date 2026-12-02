@@ -256,6 +256,79 @@ enum MailCommand {
         #[arg(short, long)]
         output: PathBuf,
     },
+    #[command(subcommand, about = "Reviewed, snapshot-backed mailbox batch cleanup")]
+    Batch(BatchCommand),
+}
+
+#[derive(Subcommand)]
+enum BatchCommand {
+    #[command(about = "Create an immutable 24-hour reviewed selection snapshot (dry run)")]
+    Preview(BatchPreviewArgs),
+    #[command(about = "Inspect an existing reviewed selection snapshot")]
+    Show {
+        #[arg(long, required = true, help = "Selection UUID or stable name")]
+        selection: String,
+    },
+    #[command(about = "Move non-retained messages in a reviewed selection to Trash")]
+    Trash(BatchTrashArgs),
+}
+
+#[derive(Clone, ValueEnum)]
+enum SelectionMode {
+    All,
+    Duplicates,
+    ThreadEarlier,
+}
+impl SelectionMode {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Duplicates => "duplicates",
+            Self::ThreadEarlier => "thread-earlier",
+        }
+    }
+}
+
+#[derive(Args)]
+struct BatchPreviewArgs {
+    #[arg(
+        long,
+        required = true,
+        help = "Exact mailbox identity, e.g. ops@example.com"
+    )]
+    identity: String,
+    #[arg(long, value_enum, default_value = "inbox")]
+    folder: Folder,
+    #[arg(long, help = "Optional search filter (<= 50 bytes)")]
+    query: Option<String>,
+    #[arg(
+        long,
+        value_enum,
+        default_value = "all",
+        help = "Retain-one strategy for duplicates or threads"
+    )]
+    mode: SelectionMode,
+    #[arg(long, help = "Reusable name for this immutable 24-hour snapshot")]
+    name: Option<String>,
+    #[arg(
+        long,
+        default_value_t = 100,
+        value_parser = clap::value_parser!(u16).range(1..=100),
+        help = "Maximum messages to evaluate (1..=100)"
+    )]
+    limit: u16,
+}
+
+#[derive(Args)]
+struct BatchTrashArgs {
+    #[arg(long, required = true, help = "Reviewed selection UUID or stable name")]
+    selection: String,
+    #[arg(
+        long,
+        required = true,
+        help = "Exact selection UUID printed by preview"
+    )]
+    confirm: String,
 }
 
 #[derive(Args)]
@@ -918,6 +991,17 @@ fn run() -> Result<()> {
         Command::Mail(MailCommand::Watch(args)) => {
             let api = Api::new(&endpoint, &cli.profile, true, cli.confirm_admin)?;
             watch_mailbox(&api, args, cli.json)
+        }
+        Command::Mail(MailCommand::Batch(command)) => {
+            let api = Api::new(&endpoint, &cli.profile, true, cli.confirm_admin)?;
+            let value = execute_batch(&api, &command)?;
+            if cli.json {
+                print_value(&value, true)
+            } else {
+                let mut out = io::stdout().lock();
+                write!(out, "{}", format_batch_output(&command, &value))?;
+                Ok(())
+            }
         }
         Command::External(command) => {
             let api = Api::new(&endpoint, &cli.profile, true, cli.confirm_admin)?;
@@ -1589,7 +1673,226 @@ fn execute_mail(api: &Api, command: MailCommand) -> Result<Value> {
         MailCommand::Attachment { id, output } => {
             download(api, &format!("/v1/attachments/{}", segment(&id)), &output)
         }
+        MailCommand::Batch(_) => unreachable!("batch is handled directly in run"),
     }
+}
+
+fn execute_batch(api: &Api, command: &BatchCommand) -> Result<Value> {
+    match command {
+        BatchCommand::Preview(args) => api.json(
+            Method::POST,
+            "/v1/mail-selections",
+            Some(&json!({
+                "identity": args.identity,
+                "folder": args.folder.as_str(),
+                "query": args.query.as_deref().unwrap_or(""),
+                "mode": args.mode.as_str(),
+                "name": args.name,
+                "limit": args.limit,
+            })),
+        ),
+        BatchCommand::Show { selection } => api.json(
+            Method::GET,
+            &format!("/v1/mail-selections/{}", segment(selection)),
+            None,
+        ),
+        BatchCommand::Trash(args) => api.json(
+            Method::POST,
+            &format!("/v1/mail-selections/{}/trash", segment(&args.selection)),
+            Some(&json!({ "confirm": args.confirm })),
+        ),
+    }
+}
+
+fn format_batch_output(command: &BatchCommand, value: &Value) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    match command {
+        BatchCommand::Preview(_) => {
+            let sel = value.get("selection");
+            let id = sanitize_terminal_text(
+                sel.and_then(|s| s.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+            );
+            let name = sel
+                .and_then(|s| s.get("name"))
+                .and_then(Value::as_str)
+                .map(sanitize_terminal_text);
+            let identity = sanitize_terminal_text(
+                sel.and_then(|s| s.get("identity"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+            );
+            let folder = sanitize_terminal_text(
+                sel.and_then(|s| s.get("folder"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("inbox"),
+            );
+            let mode = sanitize_terminal_text(
+                sel.and_then(|s| s.get("mode"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("all"),
+            );
+            let selected_count = sel
+                .and_then(|s| s.get("selectedCount"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let retained_count = sel
+                .and_then(|s| s.get("retainedCount"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let _ = writeln!(out, "Reviewed selection {id} (dry run, expires in 24h)");
+            if let Some(label) = name {
+                let _ = writeln!(out, "Name:      {label}");
+            }
+            let _ = writeln!(out, "Identity:  {identity}");
+            let _ = writeln!(out, "Scope:     folder={folder} mode={mode}");
+            let _ = writeln!(
+                out,
+                "Counts:    selected={selected_count} retained={retained_count}"
+            );
+            for (heading, field) in [("Selected", "selected"), ("Retained", "retained")] {
+                if let Some(items) = value.get(field).and_then(Value::as_array)
+                    && !items.is_empty()
+                {
+                    let _ = writeln!(out, "{heading}:");
+                    for item in items {
+                        let msg_id = sanitize_terminal_text(
+                            item.get("id").and_then(Value::as_str).unwrap_or("unknown"),
+                        );
+                        let sender = sanitize_terminal_text(
+                            item.pointer("/sender/address")
+                                .and_then(Value::as_str)
+                                .unwrap_or(""),
+                        );
+                        let subject = sanitize_terminal_text(
+                            item.get("subject").and_then(Value::as_str).unwrap_or(""),
+                        );
+                        let received = sanitize_terminal_text(
+                            item.get("receivedAt").and_then(Value::as_str).unwrap_or(""),
+                        );
+                        let _ = writeln!(out, "  - {msg_id}  {received}  {sender}  {subject}");
+                    }
+                }
+            }
+            let _ = writeln!(out, "Confirm:   --confirm {id}");
+        }
+        BatchCommand::Show { .. } => {
+            let sel = value.get("selection");
+            let id = sanitize_terminal_text(
+                sel.and_then(|s| s.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+            );
+            let name = sel
+                .and_then(|s| s.get("name"))
+                .and_then(Value::as_str)
+                .map(sanitize_terminal_text);
+            let identity = sanitize_terminal_text(
+                sel.and_then(|s| s.get("identity"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+            );
+            let folder = sanitize_terminal_text(
+                sel.and_then(|s| s.get("folder"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("inbox"),
+            );
+            let mode = sanitize_terminal_text(
+                sel.and_then(|s| s.get("mode"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("all"),
+            );
+            let expires_at = sanitize_terminal_text(
+                sel.and_then(|s| s.get("expiresAt"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(""),
+            );
+            let _ = writeln!(out, "Selection {id}");
+            if let Some(label) = name {
+                let _ = writeln!(out, "Name:      {label}");
+            }
+            let _ = writeln!(out, "Identity:  {identity}");
+            let _ = writeln!(out, "Scope:     folder={folder} mode={mode}");
+            if !expires_at.is_empty() {
+                let _ = writeln!(out, "Expires:   {expires_at}");
+            }
+            if let Some(items) = value.get("items").and_then(Value::as_array) {
+                let _ = writeln!(out, "Items ({}):", items.len());
+                for item in items {
+                    let msg_id = sanitize_terminal_text(
+                        item.get("id").and_then(Value::as_str).unwrap_or("unknown"),
+                    );
+                    let orig = sanitize_terminal_text(
+                        item.get("originalFolder")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    );
+                    let role = if item
+                        .get("retained")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        "retained"
+                    } else {
+                        "selected"
+                    };
+                    let _ = writeln!(out, "  - {msg_id}  [{role}]  folder={orig}");
+                }
+            }
+        }
+        BatchCommand::Trash(_) => {
+            let receipt = value.get("receipt");
+            let id = sanitize_terminal_text(
+                receipt
+                    .and_then(|r| r.get("selectionId"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+            );
+            let identity = sanitize_terminal_text(
+                receipt
+                    .and_then(|r| r.get("identity"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+            );
+            let moved = receipt
+                .and_then(|r| r.get("moved"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let skipped = receipt
+                .and_then(|r| r.get("skipped"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let retained = receipt
+                .and_then(|r| r.get("retained"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let _ = writeln!(out, "Batch trash receipt for {id} ({identity})");
+            let _ = writeln!(
+                out,
+                "Moved: {moved}  Skipped: {skipped}  Retained: {retained}"
+            );
+            if let Some(exceptions) = receipt
+                .and_then(|r| r.get("exceptions"))
+                .and_then(Value::as_array)
+                && !exceptions.is_empty()
+            {
+                let _ = writeln!(out, "Exceptions:");
+                for exc in exceptions {
+                    let msg_id = sanitize_terminal_text(
+                        exc.get("id").and_then(Value::as_str).unwrap_or("unknown"),
+                    );
+                    let reason = sanitize_terminal_text(
+                        exc.get("reason").and_then(Value::as_str).unwrap_or(""),
+                    );
+                    let _ = writeln!(out, "  - {msg_id}: {reason}");
+                }
+            }
+        }
+    }
+    out
 }
 
 fn watch_mailbox(api: &Api, args: MailWatchArgs, compact: bool) -> Result<()> {
@@ -2908,5 +3211,166 @@ mod tests {
         let safe = format_budget_report(&hostile);
         assert!(!safe.contains('\x1b'));
         assert!(!safe.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn parses_reviewed_batch_workflow() {
+        let preview = Cli::try_parse_from([
+            "lmail",
+            "mail",
+            "batch",
+            "preview",
+            "--identity",
+            "ops@example.com",
+            "--folder",
+            "inbox",
+            "--query",
+            "Deployment notice",
+            "--mode",
+            "duplicates",
+            "--name",
+            "deploy-cleanup",
+            "--limit",
+            "50",
+        ])
+        .expect("batch preview should parse");
+        let Command::Mail(MailCommand::Batch(BatchCommand::Preview(args))) = preview.command else {
+            panic!("expected batch preview command")
+        };
+        assert_eq!(args.identity, "ops@example.com");
+        assert_eq!(args.query.as_deref(), Some("Deployment notice"));
+        assert_eq!(args.mode.as_str(), "duplicates");
+        assert_eq!(args.name.as_deref(), Some("deploy-cleanup"));
+        assert_eq!(args.limit, 50);
+
+        for bad_limit in ["0", "101"] {
+            assert!(
+                Cli::try_parse_from([
+                    "lmail",
+                    "mail",
+                    "batch",
+                    "preview",
+                    "--identity",
+                    "ops@example.com",
+                    "--limit",
+                    bad_limit,
+                ])
+                .is_err(),
+                "limit {bad_limit} should be rejected"
+            );
+        }
+
+        let show = Cli::try_parse_from([
+            "lmail",
+            "mail",
+            "batch",
+            "show",
+            "--selection",
+            "deploy-cleanup",
+        ])
+        .expect("batch show should parse");
+        let Command::Mail(MailCommand::Batch(BatchCommand::Show { selection })) = show.command
+        else {
+            panic!("expected batch show command")
+        };
+        assert_eq!(selection, "deploy-cleanup");
+
+        let trash = Cli::try_parse_from([
+            "lmail",
+            "mail",
+            "batch",
+            "trash",
+            "--selection",
+            "deploy-cleanup",
+            "--confirm",
+            "11111111-1111-4111-8111-111111111111",
+        ])
+        .expect("batch trash should parse");
+        let Command::Mail(MailCommand::Batch(BatchCommand::Trash(args))) = trash.command else {
+            panic!("expected batch trash command")
+        };
+        assert_eq!(args.selection, "deploy-cleanup");
+        assert_eq!(args.confirm, "11111111-1111-4111-8111-111111111111");
+    }
+
+    #[test]
+    fn formats_batch_outputs_with_terminal_sanitization() {
+        let preview_cmd = BatchCommand::Preview(BatchPreviewArgs {
+            identity: "ops@example.com".to_owned(),
+            folder: Folder::Inbox,
+            query: None,
+            mode: SelectionMode::Duplicates,
+            name: Some("cleanup".to_owned()),
+            limit: 100,
+        });
+        let preview_payload = json!({
+            "selection": {
+                "id": "11111111-1111-4111-8111-111111111111",
+                "name": "cleanup\x1b[31m",
+                "identity": "ops@example.com",
+                "folder": "inbox",
+                "mode": "duplicates",
+                "selectedCount": 1,
+                "retainedCount": 1
+            },
+            "selected": [{
+                "id": "msg-1",
+                "receivedAt": "2026-12-01T10:00:00.000Z",
+                "sender": { "address": "alerts@example.com" },
+                "subject": "Alert\u{202e}spoof\x1b[2J"
+            }],
+            "retained": [{
+                "id": "msg-2",
+                "receivedAt": "2026-12-01T11:00:00.000Z",
+                "sender": { "address": "alerts@example.com" },
+                "subject": "Alert"
+            }]
+        });
+        let rendered = format_batch_output(&preview_cmd, &preview_payload);
+        assert!(rendered.contains("Reviewed selection 11111111-1111-4111-8111-111111111111"));
+        assert!(rendered.contains("--confirm 11111111-1111-4111-8111-111111111111"));
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\u{202e}'));
+
+        let show_cmd = BatchCommand::Show {
+            selection: "cleanup".to_owned(),
+        };
+        let show_payload = json!({
+            "selection": {
+                "id": "11111111-1111-4111-8111-111111111111",
+                "name": "cleanup",
+                "identity": "ops@example.com",
+                "folder": "inbox",
+                "mode": "duplicates",
+                "expiresAt": "2026-12-02 10:00:00"
+            },
+            "items": [
+                { "id": "msg-1\x1b[31m", "originalFolder": "inbox", "retained": false },
+                { "id": "msg-2", "originalFolder": "inbox", "retained": true }
+            ]
+        });
+        let rendered_show = format_batch_output(&show_cmd, &show_payload);
+        assert!(rendered_show.contains("[selected]"));
+        assert!(rendered_show.contains("[retained]"));
+        assert!(!rendered_show.contains('\x1b'));
+
+        let trash_cmd = BatchCommand::Trash(BatchTrashArgs {
+            selection: "cleanup".to_owned(),
+            confirm: "11111111-1111-4111-8111-111111111111".to_owned(),
+        });
+        let trash_payload = json!({
+            "receipt": {
+                "selectionId": "11111111-1111-4111-8111-111111111111",
+                "identity": "ops@example.com",
+                "moved": 0,
+                "skipped": 1,
+                "retained": 1,
+                "exceptions": [{ "id": "msg-1", "reason": "state changed\x1b[31m\u{202e}" }]
+            }
+        });
+        let rendered_trash = format_batch_output(&trash_cmd, &trash_payload);
+        assert!(rendered_trash.contains("Moved: 0  Skipped: 1  Retained: 1"));
+        assert!(!rendered_trash.contains('\x1b'));
+        assert!(!rendered_trash.contains('\u{202e}'));
     }
 }

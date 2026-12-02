@@ -1,10 +1,12 @@
 # Security review register
 
-Updated: 2026-12-01
+Updated: 2026-12-02
 
 This register is the canonical overview of review runs, security findings (`SEC-*`), audit findings (`AUD-*`), PASS statements, and builder self-verification for `luka-loehr/luka-mail`. Details stay in the linked finding files, [QUEUE.md](QUEUE.md), and `runs/`. The block between the markers is generated from `findings/`, `data/passes.json`, and `runs/` by `scripts/update_humans_read_this_first.py`.
 
 ## System state
+
+- 2026-12-02: service security review (`20261202-210000-service-pentest-reviewed-mail-batches-service-reviewer`) completed for reviewed mail batch selections (`migrations/0027_reviewed_mail_batches.sql`, `/v1/mail-selections` endpoints, 24h expiry cleanup in `src/worker/maintenance.ts`, OpenAPI 3.1.0 parity at `54` paths / `64` operations, and `lmail mail batch` CLI); `0` open findings, `PASS-20261202-001` confirmed, and [QUEUE.md](QUEUE.md) remains drained (`0` open tasks).
 
 - 2026-12-01: operations audit (`20261201-091500-operations-spend-caps-budget-api-audit-reviewer`) completed for hard monthly spend caps (`src/worker/budget.ts`, `migrations/0026_resource_budgets.sql`), read-only `GET /v1/budget`, OpenAPI 3.1.0 parity (`51` paths, `61` operations), `wrangler.jsonc.example` (`cpu_ms = 30000`), and `lmail budget` CLI; `0` open findings, `PASS-20261201-001` confirmed, and [QUEUE.md](QUEUE.md) remains drained (`0` open tasks).
 - 2026-11-27: security review system initialized and executed end-to-end across Worker/Auth/Mail (`20261127-001500-service-pentest-worker-mail-auth-service-reviewer`), Apple/WebView/CLI (`20261127-002000-browser-clients-webview-cli-client-reviewer`), and Whole-Codebase/Ops/Privacy (`20261127-002500-system-audit-whole-codebase-ops-privacy-system-auditor`). All 8 `SEC-*` findings and 4 `AUD-*` findings were fixed and self-verified in `26f4d72` ([fix log](fix-logs/20261127-004500-all-open-findings-lmail-lead.md)), 12 `PASS-*` statements were confirmed with test evidence, and [QUEUE.md](QUEUE.md) is fully drained (`0` open tasks).
@@ -59,6 +61,7 @@ Verify pending: 0 findings, 0 PASS statements. Re-verify pending: 0 fixes.
 | PASS-20261127-011 | confirmed | openapi-contract-parity | Canonical OpenAPI 3.1.0 specification (`openapi/openapi.json` and `GET /openapi.json`) covers all 50 paths and 60 HTTP operations with zero undocumented Worker routes, zero ghost operations, and automated parity checks against Rust CLI and Apple `APIClient` endpoints in CI. | `runs/20261127-002500-system-audit-whole-codebase-ops-privacy-system-auditor` |
 | PASS-20261127-012 | confirmed | supply-chain-and-open-source-hygiene | `npm audit` reports 0 vulnerabilities across runtime and development dependencies, GitHub Actions workflows pin every third-party action to a full 40-char commit SHA with `permissions: contents: read` and `npm ci --ignore-scripts`, and repository-wide secret/personal-data scans confirm zero leaked tokens, keys, or personal domains. | `runs/20261127-002500-system-audit-whole-codebase-ops-privacy-system-auditor` |
 | PASS-20261201-001 | confirmed | worker-spend-caps-and-budget-api | Hard monthly Cloudflare spend caps (`src/worker/budget.ts`, `migrations/0026_resource_budgets.sql`) enforce atomic D1 `INSERT ... ON CONFLICT DO UPDATE ... WHERE used + excluded.used <= ?` ceilings with a 60-second isolate circuit breaker, fail-closed HTTP 429 and non-retrying queue `ack()`, and 18-month retention; `GET /v1/budget` requires `account:read` on an unrestricted key with strict `YYYY-MM` validation and `Cache-Control: no-store`, synced with OpenAPI 3.1.0, `wrangler.jsonc.example` (`cpu_ms = 30000`), and `lmail budget` terminal sanitization. | `runs/20261201-091500-operations-spend-caps-budget-api-audit-reviewer` |
+| PASS-20261202-001 | confirmed | worker-reviewed-mail-batches | Reviewed mail batch selection endpoints (`POST /v1/mail-selections`, `GET /v1/mail-selections/:selection`, `POST /v1/mail-selections/:selection/trash`) and `migrations/0027_reviewed_mail_batches.sql` enforce authentication, `mail:read`/`mail:write` scopes, key ownership isolation (`key_id = principal.keyId`), exact mailbox identity allowlists, a 100-item cap, 24-hour immutable snapshots with scheduled maintenance pruning, `d1_writes` monthly spend-cap hygiene, UUID confirmation (`428` on mismatch), drift-safe parameterized updates, OpenAPI 3.1.0 3-way parity (`54` paths, `64` operations), and terminal sanitization in `lmail mail batch preview\|show\|trash`. | `runs/20261202-210000-service-pentest-reviewed-mail-batches-service-reviewer` |
 
 ## Runs
 
@@ -68,5 +71,6 @@ Verify pending: 0 findings, 0 PASS statements. Re-verify pending: 0 fixes.
 | [20261127-002000-browser-clients-webview-cli-client-reviewer](runs/20261127-002000-browser-clients-webview-cli-client-reviewer/report.md) | browser | completed | synced | checked |
 | [20261127-002500-system-audit-whole-codebase-ops-privacy-system-auditor](runs/20261127-002500-system-audit-whole-codebase-ops-privacy-system-auditor/report.md) | system-audit | completed | synced | checked |
 | [20261201-091500-operations-spend-caps-budget-api-audit-reviewer](runs/20261201-091500-operations-spend-caps-budget-api-audit-reviewer/report.md) | operations | completed | synced | checked |
+| [20261202-210000-service-pentest-reviewed-mail-batches-service-reviewer](runs/20261202-210000-service-pentest-reviewed-mail-batches-service-reviewer/report.md) | service-pentest | completed | synced | checked |
 
 <!-- END GENERATED -->

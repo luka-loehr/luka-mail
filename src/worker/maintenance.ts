@@ -73,6 +73,7 @@ export async function runMaintenance(env: Env, cleanup: boolean): Promise<Mainte
       env.DB.prepare("DELETE FROM native_authorization_requests WHERE datetime(expires_at) <= datetime('now')"),
       env.DB.prepare("DELETE FROM native_authorization_codes WHERE datetime(expires_at) <= datetime('now')"),
       env.DB.prepare("DELETE FROM native_sessions WHERE datetime(expires_at) <= datetime('now')"),
+      env.DB.prepare("DELETE FROM mail_selections WHERE datetime(expires_at) <= datetime('now')"),
       env.DB.prepare("DELETE FROM resource_usage_monthly WHERE month < strftime('%Y-%m', 'now', '-18 months')"),
     ]);
   }

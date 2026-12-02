@@ -198,6 +198,14 @@ export function buildOpenApiSpec() {
           schema: { type: "string", minLength: 1, maxLength: 64, description: "API key identifier." },
           example: "k9f2m4x8p1q7z3w5",
         },
+        SelectionPath: {
+          name: "selection",
+          in: "path",
+          required: true,
+          description: "Reviewed mail selection UUID or key-scoped stable name.",
+          schema: { type: "string", minLength: 1, maxLength: 64, description: "Selection UUID or stable name." },
+          example: "digest-cleanup",
+        },
       },
       responses: {
         BadRequest: jsonResponse("Request body is invalid JSON, fails schema validation, or carries an invalid parameter.", schemaRef("ErrorResponse"), {
@@ -390,6 +398,81 @@ export function buildOpenApiSpec() {
             },
           ],
           description: "Full message detail response.",
+        },
+        MailSelectionMode: {
+          type: "string",
+          enum: ["all", "duplicates", "thread-earlier"],
+          description: "Selection mode: `all` selects every matching message, `duplicates` selects older exact duplicates while retaining the newest, `thread-earlier` selects earlier messages in each thread while retaining the newest.",
+        },
+        MailSelectionMessage: {
+          allOf: [
+            schemaRef("MessageSummary"),
+            {
+              type: "object",
+              required: ["identityAddress", "contentFingerprint"],
+              description: "Additional identity and content fingerprint fields for reviewed batch selection items.",
+              properties: {
+                identityAddress: schemaRef("EmailAddress"),
+                contentFingerprint: { type: "string", description: "Base64url SHA-256 fingerprint of the trimmed message preview." },
+              },
+            },
+          ],
+          description: "Message summary with identity and content fingerprint inside a reviewed selection preview.",
+        },
+        MailSelectionItem: {
+          type: "object",
+          required: ["id", "identity", "originalFolder", "retained"],
+          description: "Immutable snapshot item recorded inside a reviewed mail selection.",
+          properties: {
+            id: { type: "string", description: "Message identifier." },
+            identity: schemaRef("EmailAddress"),
+            originalFolder: { type: "string", description: "Folder observed when the snapshot was created." },
+            retained: { type: "boolean", description: "True when the message is retained rather than targeted for mutation." },
+          },
+        },
+        MailSelectionRecord: {
+          type: "object",
+          required: ["id", "name", "identity", "folder", "query", "mode", "selectedCount", "retainedCount", "createdAt", "expiresAt"],
+          description: "Persisted reviewed mail selection metadata.",
+          properties: {
+            id: { type: "string", format: "uuid", description: "Selection UUID also required as the destructive confirmation token." },
+            name: { type: ["string", "null"], maxLength: 64, description: "Optional stable key-scoped name for this selection." },
+            identity: schemaRef("EmailAddress"),
+            folder: { type: "string", description: "Source folder queried for the snapshot." },
+            query: { type: "string", maxLength: 50, description: "Search query filter used for the snapshot." },
+            mode: schemaRef("MailSelectionMode"),
+            selectedCount: { type: "integer", minimum: 0, maximum: 100, description: "Number of messages selected for action." },
+            retainedCount: { type: "integer", minimum: 0, maximum: 100, description: "Number of messages explicitly retained." },
+            createdAt: { type: "string", description: "UTC timestamp when the selection was created." },
+            expiresAt: { type: "string", description: "UTC timestamp when the 24-hour snapshot expires." },
+          },
+        },
+        MailSelectionTrashReceipt: {
+          type: "object",
+          required: ["selectionId", "identity", "action", "moved", "skipped", "retained", "exceptions", "completedAt"],
+          description: "Structured execution receipt returned after trashing a reviewed mail selection.",
+          properties: {
+            selectionId: { type: "string", format: "uuid", description: "Executed selection UUID." },
+            identity: schemaRef("EmailAddress"),
+            action: { type: "string", enum: ["trash"], description: "Action applied to selected items." },
+            moved: { type: "integer", minimum: 0, description: "Count of messages moved to trash." },
+            skipped: { type: "integer", minimum: 0, description: "Count of selected messages skipped due to state drift." },
+            retained: { type: "integer", minimum: 0, description: "Count of messages intentionally retained." },
+            exceptions: {
+              type: "array",
+              description: "Per-message drift exceptions where no action was taken.",
+              items: {
+                type: "object",
+                required: ["id", "reason"],
+                description: "Skipped item exception.",
+                properties: {
+                  id: { type: "string", description: "Message identifier." },
+                  reason: { type: "string", description: "Human-readable reason no action was taken." },
+                },
+              },
+            },
+            completedAt: { type: "string", format: "date-time", description: "ISO-8601 UTC completion timestamp." },
+          },
         },
         Draft: {
           type: "object",
@@ -1397,6 +1480,127 @@ export function buildOpenApiSpec() {
               content: { "message/rfc822": { schema: { type: "string", description: "Raw RFC 822 bytes." } } },
             },
             ...errorResponses(401, 403, 404, 429),
+          },
+        },
+      },
+      "/v1/mail-selections": {
+        post: {
+          operationId: "createMailSelection",
+          tags: ["Mail"],
+          summary: "Create a reviewed 24-hour mail selection snapshot",
+          description: "Queries up to 100 matching messages for one exact mailbox identity, classifies selected vs retained items, and stores an immutable 24-hour dry-run snapshot (`mail:read`).",
+          security: apiSecurity,
+          requestBody: jsonBody("Reviewed mail selection preview parameters.", {
+            type: "object",
+            required: ["identity"],
+            description: "Reviewed mail selection request.",
+            properties: {
+              identity: schemaRef("EmailAddress"),
+              folder: { type: "string", enum: ["inbox", "sent", "archive", "trash", "starred", "all", "spam"], default: "inbox", description: "Folder to query." },
+              query: { type: "string", maxLength: 50, default: "", description: "Optional literal search filter (<= 50 UTF-8 bytes)." },
+              mode: schemaRef("MailSelectionMode"),
+              name: { type: ["string", "null"], minLength: 1, maxLength: 64, pattern: "^[A-Za-z0-9._-]+$", description: "Optional stable key-scoped name replacing any prior snapshot of the same name." },
+              limit: { type: "integer", minimum: 1, maximum: 100, default: 100, description: "Maximum number of messages to inspect (1..=100)." },
+            },
+          }, {
+            identity: "ops@example.com",
+            folder: "inbox",
+            query: "Weekly Digest",
+            mode: "duplicates",
+            name: "digest-cleanup",
+            limit: 100,
+          }),
+          responses: {
+            200: jsonResponse("Dry-run reviewed selection snapshot and confirmation token.", {
+              type: "object",
+              required: ["selection", "selected", "retained", "duplicateCriteria", "dryRun", "confirmation"],
+              description: "Selection preview payload.",
+              properties: {
+                selection: {
+                  type: "object",
+                  required: ["id", "name", "identity", "folder", "query", "mode", "selectedCount", "retainedCount", "expiresInHours"],
+                  description: "Created selection summary.",
+                  properties: {
+                    id: { type: "string", format: "uuid", description: "Selection UUID." },
+                    name: { type: ["string", "null"], description: "Optional stable name." },
+                    identity: schemaRef("EmailAddress"),
+                    folder: { type: "string", description: "Queried folder." },
+                    query: { type: "string", description: "Applied query string." },
+                    mode: schemaRef("MailSelectionMode"),
+                    selectedCount: { type: "integer", minimum: 0, maximum: 100, description: "Selected message count." },
+                    retainedCount: { type: "integer", minimum: 0, maximum: 100, description: "Retained message count." },
+                    expiresInHours: { type: "integer", enum: [24], description: "Snapshot lifetime in hours." },
+                  },
+                },
+                selected: { type: "array", description: "Messages selected for action.", items: schemaRef("MailSelectionMessage") },
+                retained: { type: "array", description: "Messages retained by the selection strategy.", items: schemaRef("MailSelectionMessage") },
+                duplicateCriteria: { type: "array", description: "Fields used for exact duplicate grouping.", items: { type: "string", description: "Criterion name." } },
+                dryRun: { type: "boolean", enum: [true], description: "Always true; preview never mutates mail." },
+                confirmation: {
+                  type: "object",
+                  required: ["required", "value"],
+                  description: "UUID confirmation token required before destructive execution.",
+                  properties: {
+                    required: { type: "boolean", enum: [true], description: "Always true." },
+                    value: { type: "string", format: "uuid", description: "Exact selection UUID to echo in `confirm`." },
+                  },
+                },
+              },
+            }),
+            ...errorResponses(400, 401, 403, 413, 429),
+          },
+        },
+      },
+      "/v1/mail-selections/{selection}": {
+        get: {
+          operationId: "getMailSelection",
+          tags: ["Mail"],
+          summary: "Inspect a reviewed mail selection snapshot",
+          description: "Returns metadata and immutable snapshot items for a non-expired selection owned by the calling key (`mail:read`).",
+          security: apiSecurity,
+          parameters: [paramRef("SelectionPath")],
+          responses: {
+            200: jsonResponse("Selection metadata and items.", {
+              type: "object",
+              required: ["selection", "items"],
+              description: "Stored selection snapshot.",
+              properties: {
+                selection: schemaRef("MailSelectionRecord"),
+                items: { type: "array", description: "Ordered snapshot items.", items: schemaRef("MailSelectionItem") },
+              },
+            }),
+            ...errorResponses(401, 403, 404, 429),
+          },
+        },
+      },
+      "/v1/mail-selections/{selection}/trash": {
+        post: {
+          operationId: "trashMailSelection",
+          tags: ["Mail"],
+          summary: "Move selected messages in a reviewed snapshot to trash",
+          description: "Requires the exact selection UUID in `confirm` (else `428`), moves only non-retained items still in their reviewed identity and original folder to `trash`, and returns a structured receipt (`mail:write`).",
+          security: apiSecurity,
+          parameters: [paramRef("SelectionPath")],
+          requestBody: jsonBody("Explicit UUID confirmation for destructive batch trash.", {
+            type: "object",
+            required: ["confirm"],
+            description: "Confirmation payload.",
+            properties: {
+              confirm: { type: "string", format: "uuid", description: "Must equal the exact selection UUID returned by preview." },
+            },
+          }, {
+            confirm: "11111111-1111-4111-8111-111111111111",
+          }),
+          responses: {
+            200: jsonResponse("Structured batch trash execution receipt.", {
+              type: "object",
+              required: ["receipt"],
+              description: "Trash receipt envelope.",
+              properties: {
+                receipt: schemaRef("MailSelectionTrashReceipt"),
+              },
+            }),
+            ...errorResponses(401, 403, 404, 413, 428, 429),
           },
         },
       },

@@ -182,6 +182,20 @@
       "verify_session": "lmail-lead session b115c4ea-4c96-4da7-8433-d1a76e9245c1 of 2026-12-01",
       "verify_run": "runs/20261201-091500-operations-spend-caps-budget-api-audit-reviewer",
       "verify_note": "Verified in code, tests/budget.test.ts, tests/openapi-contract.test.ts, npm run test:all, and Rust CLI cargo test."
+    },
+    {
+      "id": "PASS-20261202-001",
+      "statement": "Reviewed mail batch selection endpoints (`POST /v1/mail-selections`, `GET /v1/mail-selections/:selection`, `POST /v1/mail-selections/:selection/trash`) and `migrations/0027_reviewed_mail_batches.sql` enforce authentication, `mail:read`/`mail:write` scopes, key ownership isolation (`key_id = principal.keyId`), exact mailbox identity allowlists, a 100-item cap, 24-hour immutable snapshots with scheduled maintenance pruning, `d1_writes` monthly spend-cap hygiene, UUID confirmation (`428` on mismatch), drift-safe parameterized updates, OpenAPI 3.1.0 3-way parity (`54` paths, `64` operations), and terminal sanitization in `lmail mail batch preview|show|trash`.",
+      "scope": "worker-reviewed-mail-batches",
+      "origin_run": "runs/20261202-210000-service-pentest-reviewed-mail-batches-service-reviewer",
+      "found_by": "lmail-lead",
+      "found_model": "gemini-4-neon-medium",
+      "verify_status": "confirmed",
+      "verify_by": "lmail-lead",
+      "verify_model": "gemini-4-neon-medium",
+      "verify_session": "lmail-lead session 4d8ed444-5ef2-4469-823b-09dabeeec67a of 2026-12-02",
+      "verify_run": "runs/20261202-210000-service-pentest-reviewed-mail-batches-service-reviewer",
+      "verify_note": "Verified in code, tests/mail-selections.test.ts, tests/openapi-contract.test.ts, npm run test:all, and Rust CLI cargo test."
     }
   ]
 }

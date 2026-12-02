@@ -1,6 +1,10 @@
 {
   "entries": [
     {
+      "at": "2026-12-02T21:05:00+00:00",
+      "text": "Service security review completed in runs/20261202-210000-service-pentest-reviewed-mail-batches-service-reviewer covering migrations/0027_reviewed_mail_batches.sql, POST/GET/trash /v1/mail-selections, 24h maintenance expiry cleanup, OpenAPI 3.1.0 parity (54 paths, 64 operations), and lmail mail batch CLI: 0 open findings, PASS-20261202-001 confirmed, QUEUE.md drained (0 open tasks)."
+    },
+    {
       "at": "2026-12-01T09:20:00+00:00",
       "text": "Operations audit completed in runs/20261201-091500-operations-spend-caps-budget-api-audit-reviewer covering src/worker/budget.ts, migrations/0026_resource_budgets.sql, authenticated read-only GET /v1/budget, OpenAPI 3.1.0 parity (51 paths, 61 operations), wrangler.jsonc.example cpu_ms=30000 sync, and lmail budget CLI: 0 open findings, PASS-20261201-001 confirmed, QUEUE.md drained (0 open tasks)."
     },

@@ -81,6 +81,9 @@ List reads return `ETag`; send `If-None-Match` to get `304`. Cursors (`nextCurso
 | `GET /v1/messages/:id/raw` | `mail:read` | `message/rfc822` |
 | `GET /v1/messages/:id/sender-logo` | `mail:read` | BIMI/brand logo of a DMARC-authenticated sender |
 | `PATCH /v1/messages/:id` | `mail:write` | `{ unread?, starred?, folder?: inbox\|sent\|archive\|trash, spam? }`; only visible (ready) messages |
+| `POST /v1/mail-selections` | `mail:read` | Create immutable 24-hour dry-run snapshot (`{ identity, folder?, query?, mode?: all\|duplicates\|thread-earlier, name?, limit? 1..100 }`) |
+| `GET /v1/mail-selections/:selection` | `mail:read` | Inspect a non-expired selection owned by the calling key (by UUID or stable name) |
+| `POST /v1/mail-selections/:selection/trash` | `mail:write` | Move non-retained snapshot items still in their reviewed identity and folder to `trash`; requires `{ confirm: <selection-uuid> }` (else `428`) |
 | `GET /v1/attachments/:id` | `mail:read` | Download |
 | `POST /v1/messages/send` | `mail:send` | `{ idempotencyKey (uuid), from, to[1..20], cc?, bcc?, subject?, text, html?, replyToMessageId?, attachments?[≤10] { filename, contentType, data (base64) } }`; at most 20 unique recipients |
 | `GET /v1/send-requests/:idempotencyKey` | `mail:send` | Per-recipient delivery state of the key's own send |
