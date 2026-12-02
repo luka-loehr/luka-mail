@@ -14,9 +14,10 @@
 ## Features
 
 - **Cloudflare data plane** — Routes, stores, indexes, and sends mail using Email Routing, Queues, D1, R2, and Email Sending with no origin server.
-- **Native Apple clients** — SwiftUI iPhone, iPad, and Mac apps with passkey + PKCE sign-in, offline cache, incremental delta sync, APNs push, and on-device demo mode.
-- **Scoped Rust CLI** — `lmail` provides human-readable and `--json` commands for reading, sending, watching, auditing, and administering mailboxes.
-- **Clef inbox autopilot** — Dual Cloudflare Clef decision models classify incoming mail, filter spam (~$0.37 per 1,000 messages, inside Cloudflare's free daily allowance), file routine notifications, draft replies in your style, and write a daily brief under a configurable spend cap.
+- **Native Apple clients** — SwiftUI iPhone, iPad, and Mac apps with passkey + PKCE sign-in, offline cache, incremental delta sync, APNs push, Clef triage indicators with action undo, on-demand Clef reply drafts, and on-device demo mode.
+- **Scoped Rust CLI** — `lmail` provides human-readable and `--json` commands for reading, sending, watching, inspecting monthly budgets (`lmail budget`), auditing, and administering mailboxes.
+- **Clef inbox autopilot** — Dual Cloudflare Clef decision models classify incoming mail, filter spam (~$0.37 per 1,000 messages, inside Cloudflare's free daily allowance), file routine notifications, draft replies in your style, and write a daily brief under configurable daily and hard monthly spend caps.
+- **Hard monthly spend caps (`<= $10/mo`)** — Software-enforced monthly ceilings across R2, Queues, Workers AI ($5/mo hard cap), Email Service, Worker requests, and D1 writes with fail-closed circuit breakers and `GET /v1/budget` / `lmail budget` telemetry.
 - **OpenAPI 3.1 contract** — Complete machine-readable schema (`openapi/openapi.json` and `GET /openapi.json`) enforced in CI against every Worker route and CLI call.
 - **External IMAP replication** — Mirrors existing IMAP/SMTP mailboxes into the same D1/R2 store and unified client experience.
 - **Hardened & continuously audited** — Scoped, identity-allowlisted API keys, 30-day revocable native sessions, idempotent sending, blocked remote images, 180-day audit logs, and an in-repo `security-reviews/` register validated on every push.

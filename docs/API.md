@@ -30,7 +30,7 @@ Errors are JSON: `{ "error": "...", "code": "...", "retryable": bool, "details"?
 | 409 | `conflict` | State conflict (idempotency key reused with other content, ambiguous id prefix, nothing to undo) |
 | 413 | `payload_too_large` | Body above 7 MiB (`/auth`: 256 KiB) |
 | 428 | – | Admin mutation without the confirmation header |
-| 429 | `rate_limited` | `Retry-After: 60` |
+| 429 | `rate_limited` | `Retry-After: 60`, or monthly resource spend cap reached (`details.code: "resource_budget_exceeded"`) |
 | 500 | `internal_error` | Unexpected failure, on every route as JSON; details only in Workers Logs (under the request id for `/v1`) |
 
 Rate limits per minute (`wrangler.jsonc`): 120 per IP before authentication, 300 per key, 30 sends per key, 10 admin mutations per key.
@@ -64,6 +64,7 @@ List reads return `ETag`; send `If-None-Match` to get `304`. Cursors (`nextCurso
 | Route | Scope | Notes |
 | --- | --- | --- |
 | `GET /v1/whoami` | `account:read` | Principal (key id, name, scopes, identities) and owner |
+| `GET /v1/budget?month=YYYY-MM` | `account:read`, unrestricted key | Monthly Cloudflare resource usage vs hard spend caps (`<= $10/mo`); defaults to current UTC month |
 | `GET /v1/doctor` | `account:read` + `addresses:read` | Database, R2, queue, routing rules, DNS, external accounts; only what the key can access |
 | `GET /v1/deliverability?hours=1..168` | `account:read` + `addresses:read` | Sending report, default 24 hours |
 | `GET /v1/audit?limit&cursor&keyId&action` | `audit:read` | `action` is a literal substring (≤ 50 bytes), `keyId` ≤ 64 characters |

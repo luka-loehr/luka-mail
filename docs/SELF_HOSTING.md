@@ -148,6 +148,31 @@ await fetch("/auth/passkeys/register/verify", {
 
 Once `{ registered: true }` is returned, open the iPhone, iPad, or Mac app, enter `mail.example.com`, and sign in with your passkey.
 
+## Hard monthly spend caps
+
+lmail enforces hard software-level monthly caps in `src/worker/budget.ts` (persisted in D1 `resource_usage_monthly` with a 60-second per-isolate fail-closed circuit breaker) plus `limits.cpu_ms = 30000` in `wrangler.jsonc` so total Cloudflare usage stays strictly `<= $10/month` even under retry loops or abuse spikes:
+
+| Resource | Hard monthly cap |
+| --- | --- |
+| `r2_class_a` | 500,000 ops |
+| `r2_class_b` | 2,000,000 ops |
+| `r2_bytes_written` | 10 GiB |
+| `queue_ops` | 250,000 ops |
+| `email_sends` | 5,000 emails |
+| `ai_requests` | 50,000 requests |
+| `ai_micro_usd` | $5.00 (`5,000,000` micro-USD) |
+| `worker_requests` | 2,000,000 requests |
+| `d1_writes` | 500,000 writes |
+
+When a cap is tripped, the Worker fails closed with HTTP `429` (`details.code = "resource_budget_exceeded"`). Inspect live monthly consumption with an unrestricted `account:read` key:
+
+```bash
+lmail budget
+lmail budget --month 2026-12 --json
+```
+
+This calls `GET /v1/budget` (optional `?month=YYYY-MM`).
+
 ## External IMAP/SMTP accounts (optional)
 
 lmail can replicate any external IMAP mailbox into D1 and R2 and send through its SMTP server:
