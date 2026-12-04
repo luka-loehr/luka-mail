@@ -3,7 +3,7 @@ PRAGMA foreign_keys = ON;
 -- Reviewed batch selections are immutable 24-hour snapshots. Storing the
 -- original identity and folder lets execution detect drift instead of acting
 -- on a different mailbox state than the operator reviewed.
-CREATE TABLE mail_selections (
+CREATE TABLE IF NOT EXISTS mail_selections (
   id TEXT PRIMARY KEY,
   key_id TEXT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
   name TEXT,
@@ -17,12 +17,12 @@ CREATE TABLE mail_selections (
   expires_at TEXT NOT NULL
 );
 
-CREATE UNIQUE INDEX mail_selections_key_name_idx
+CREATE UNIQUE INDEX IF NOT EXISTS mail_selections_key_name_idx
   ON mail_selections(key_id, name) WHERE name IS NOT NULL;
-CREATE INDEX mail_selections_expiry_idx ON mail_selections(expires_at);
-CREATE INDEX mail_selections_key_identity_idx ON mail_selections(key_id, identity_address);
+CREATE INDEX IF NOT EXISTS mail_selections_expiry_idx ON mail_selections(expires_at);
+CREATE INDEX IF NOT EXISTS mail_selections_key_identity_idx ON mail_selections(key_id, identity_address);
 
-CREATE TABLE mail_selection_items (
+CREATE TABLE IF NOT EXISTS mail_selection_items (
   selection_id TEXT NOT NULL REFERENCES mail_selections(id) ON DELETE CASCADE,
   message_id TEXT NOT NULL,
   identity_address TEXT NOT NULL,
@@ -32,7 +32,7 @@ CREATE TABLE mail_selection_items (
   PRIMARY KEY (selection_id, message_id)
 );
 
-CREATE INDEX mail_selection_items_selection_idx
+CREATE INDEX IF NOT EXISTS mail_selection_items_selection_idx
   ON mail_selection_items(selection_id, retained, ordinal);
 
 PRAGMA optimize;
