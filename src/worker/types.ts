@@ -7,6 +7,10 @@ interface WorkerSecrets {
   APNS_KEY_ID?: string;
   APNS_TEAM_ID?: string;
   APNS_PRIVATE_KEY?: string;
+  BOTS_SSO_ISSUER?: string;
+  BOTS_SSO_JWKS_URL?: string;
+  BOTS_SSO_AUDIENCE?: string;
+  BOTS_SSO_ALLOWED_SUBS?: string;
 }
 
 declare global {

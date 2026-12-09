@@ -39,6 +39,12 @@ struct LukaMailApp: App {
                     guard store.configured, let target = pushNotifications.target else { return }
                     if await store.openNotification(target) { pushNotifications.consume(target) }
                 }
+                .onOpenURL { url in
+                    Task { await store.openDeepLink(url) }
+                }
+                .task(id: "deep-link-\(store.configured)") {
+                    await store.drainPendingDeepLink()
+                }
         }
     }
 }

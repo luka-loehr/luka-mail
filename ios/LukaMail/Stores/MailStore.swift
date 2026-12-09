@@ -57,6 +57,7 @@ final class MailStore {
     private(set) var lastSuccessfulSync: Date?
     private(set) var logoCacheVersion = 0
     private(set) var pendingNotificationTarget: MailNotificationTarget?
+    private var pendingDeepLinkURL: URL?
 
     private(set) var endpoint: String
     private(set) var isDemoMode = false
@@ -572,6 +573,66 @@ final class MailStore {
 
     func consumeNotification(_ target: MailNotificationTarget) {
         if pendingNotificationTarget == target { pendingNotificationTarget = nil }
+    }
+
+    @discardableResult
+    func openDeepLink(_ url: URL) async -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "lmail" || scheme == "lukamail" else { return false }
+        let host = url.host?.lowercased() ?? ""
+        if host == "auth" { return false }
+        guard host == "message" || host == "thread" else { return false }
+
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let rawID = url.pathComponents
+            .dropFirst()
+            .first?
+            .removingPercentEncoding?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !rawID.isEmpty else { return false }
+
+        guard configured else {
+            pendingDeepLinkURL = url
+            return false
+        }
+        pendingDeepLinkURL = nil
+
+        if let requestedIdentity = components?.queryItems?.first(where: { $0.name == "identity" })?.value,
+           identities.contains(where: { $0.address == requestedIdentity }),
+           selectedInbox != requestedIdentity {
+            await selectInbox(requestedIdentity)
+        }
+
+        let resolvedMessageID: String
+        if host == "message" {
+            resolvedMessageID = rawID
+        } else {
+            if let existing = messages.first(where: { $0.threadId == rawID }) {
+                resolvedMessageID = existing.id
+            } else {
+                await refresh()
+                guard let matched = messages.first(where: { $0.threadId == rawID }) else {
+                    presentError("Thread Unavailable", "This thread is no longer available in this mailbox.")
+                    return false
+                }
+                resolvedMessageID = matched.id
+            }
+        }
+
+        if !(await loadDetail(id: resolvedMessageID)) {
+            guard let message = messages.first(where: { $0.id == resolvedMessageID }) else {
+                presentError("Message Unavailable", "This message is no longer available in this mailbox.")
+                return false
+            }
+            detail = Self.previewDetail(from: message)
+        }
+        let targetIdentity = selectedInbox
+        pendingNotificationTarget = MailNotificationTarget(messageID: resolvedMessageID, identity: targetIdentity)
+        return true
+    }
+
+    func drainPendingDeepLink() async {
+        guard configured, let url = pendingDeepLinkURL else { return }
+        _ = await openDeepLink(url)
     }
 
     func watchMailboxChanges() async {

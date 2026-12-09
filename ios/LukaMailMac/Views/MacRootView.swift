@@ -43,9 +43,19 @@ struct MacRootView: View {
             guard let selectedMessageID, !ids.contains(selectedMessageID) else { return }
             self.selectedMessageID = nil
         }
+        .onChange(of: store.pendingNotificationTarget) { _, target in
+            if let target {
+                selectedMessageID = target.messageID
+                store.consumeNotification(target)
+            }
+        }
         .onAppear {
             if let appearance = DemoLaunch.string("DemoAppearance") {
                 NSApp.appearance = NSAppearance(named: appearance == "dark" ? .darkAqua : .aqua)
+            }
+            if let target = store.pendingNotificationTarget {
+                selectedMessageID = target.messageID
+                store.consumeNotification(target)
             }
         }
         .task(id: store.configured) {

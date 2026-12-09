@@ -14,6 +14,12 @@ struct LukaMailMacApp: App {
                     guard store.configured, scenePhase == .active else { return }
                     await store.watchMailboxChanges()
                 }
+                .onOpenURL { url in
+                    Task { await store.openDeepLink(url) }
+                }
+                .task(id: "deep-link-\(store.configured)") {
+                    await store.drainPendingDeepLink()
+                }
         }
         .defaultSize(width: 1_180, height: 760)
         .windowResizability(.contentMinSize)

@@ -1,4 +1,5 @@
 import type { Context, MiddlewareHandler } from "hono";
+import { isEdDsaJwt, verifyBotsSsoJwt } from "./bots-sso";
 import { randomToken, sha256 } from "./crypto";
 import type { ApiKeyRow, Env } from "./types";
 
@@ -127,7 +128,29 @@ export async function authenticateBearer(env: Env, token: string): Promise<Authe
     if (!row || !await constantTimeEqual(actualHash, row.secret_hash) || !isActiveKey(row)) return null;
     return { row, authMethod: "api-key", isDeviceKey: tokenKind === "device" };
   }
-  return authenticateNativeSession(env, token);
+  const nativeSession = await authenticateNativeSession(env, token);
+  if (nativeSession) return nativeSession;
+  if (isEdDsaJwt(token)) return authenticateBotsSso(env, token);
+  return null;
+}
+
+export async function authenticateBotsSso(env: Env, token: string): Promise<AuthenticatedPrincipal | null> {
+  const verified = await verifyBotsSsoJwt(env, token);
+  if (!verified) return null;
+  const nowIso = new Date().toISOString();
+  const row: ApiKeyRow = {
+    id: `bots-sso:${verified.sub}`,
+    name: "Bots SSO",
+    secret_hash: "",
+    scopes_json: JSON.stringify(NATIVE_SESSION_SCOPES),
+    expires_at: null,
+    revoked_at: null,
+    created_by: "bots-sso",
+    created_at: nowIso,
+    last_used_at: nowIso,
+    allowed_identities_json: null,
+  };
+  return { row, authMethod: "api-key" };
 }
 
 export async function authenticateNativeSession(env: Env, token: string): Promise<AuthenticatedPrincipal | null> {
