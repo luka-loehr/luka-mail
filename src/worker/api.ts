@@ -468,9 +468,8 @@ api.post("/logo-backfill", requireScope("mail:read"), async (c) => {
   }));
   const correspondents = [...new Map(eligible.filter((item): item is { address: string; domain: string } => item !== null)
     .map((item) => [item.address, item])).values()];
-  for (const item of correspondents) {
-    await senderLogo(c.env, item.domain, item.address).catch(() => null);
-  }
+  // Fetch sender logos concurrently per unique batch rather than blocking serially on slow/dropped DNS/HTTPS upstreams.
+  await Promise.all(correspondents.map((item) => senderLogo(c.env, item.domain, item.address).catch(() => null)));
   return c.json({ processed: batch.length, nextCursor: result.results.length > 10 ? batch.at(-1)?.id ?? null : null });
 });
 

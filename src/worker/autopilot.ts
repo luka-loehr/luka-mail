@@ -300,29 +300,98 @@ export async function tidyInbox(env: Env): Promise<number> {
   const groups = new Map<string, TidyRow[]>();
   for (const row of rows.results) {
     const group = `${row.identity_address ?? ""}\u0000${row.sender_address}`;
-    groups.set(group, [...groups.get(group) ?? [], row]);
+    let bucket = groups.get(group);
+    if (!bucket) {
+      bucket = [];
+      groups.set(group, bucket);
+    }
+    bucket.push(row);
   }
   const related: RelatedAction[] = [];
+  const filedIds = new Set<string>();
   const file = (row: TidyRow, detail: string) => {
-    if (row.starred || related.some((item) => item.messageId === row.id)) return;
+    if (row.starred || filedIds.has(row.id)) return;
+    filedIds.add(row.id);
     related.push({ messageId: row.id, detail, before: { folder: "inbox", unread: row.unread, starred: row.starred, spam: 0,
       senderAddress: row.sender_address, identityAddress: row.identity_address } });
   };
+  const suffixesOf = (key: string): string[] => {
+    const words = key.split(" ");
+    if (words.length <= 3) return [];
+    const out: string[] = [];
+    for (let start = 1; start <= words.length - 3; start += 1) {
+      out.push(words.slice(start).join(" "));
+    }
+    return out;
+  };
   for (const newestFirst of groups.values()) {
-    const seen = new Set<string>();
-    newestFirst.forEach((row, index) => {
+    const n = newestFirst.length;
+    const keys = new Array<string>(n);
+    const resolvedFlags = new Array<boolean>(n);
+    const wordCounts = new Array<number>(n);
+    const byExactKey = new Map<string, number[]>();
+    const byProperSuffix = new Map<string, number[]>();
+
+    for (let i = 0; i < n; i += 1) {
+      const row = newestFirst[i]!;
       const key = alertKey(row.subject);
-      if (key.length < 4) return;
-      if (isResolution(row.subject)) {
+      keys[i] = key;
+      if (key.length < 4) {
+        resolvedFlags[i] = false;
+        wordCounts[i] = 0;
+        continue;
+      }
+      const isRes = isResolution(row.subject);
+      resolvedFlags[i] = isRes;
+      wordCounts[i] = key.split(" ").length;
+      if (!isRes) {
+        let exactList = byExactKey.get(key);
+        if (!exactList) { exactList = []; byExactKey.set(key, exactList); }
+        exactList.push(i);
+        for (const suf of suffixesOf(key)) {
+          let sufList = byProperSuffix.get(suf);
+          if (!sufList) { sufList = []; byProperSuffix.set(suf, sufList); }
+          sufList.push(i);
+        }
+      }
+    }
+
+    const seen = new Set<string>();
+    for (let index = 0; index < n; index += 1) {
+      const key = keys[index]!;
+      if (key.length < 4) continue;
+      const row = newestFirst[index]!;
+      if (resolvedFlags[index]) {
         file(row, "alert resolved");
-        for (const older of newestFirst.slice(index + 1)) {
-          if (!isResolution(older.subject) && resolves(key, alertKey(older.subject))) file(older, "alert resolved");
+        const matched = new Set<number>();
+        const collectAfter = (list: number[] | undefined) => {
+          if (!list) return;
+          // Walk from oldest; prune already-filed indices from tail when possible.
+          for (let k = 0; k < list.length; k += 1) {
+            const idx = list[k]!;
+            if (idx > index && !filedIds.has(newestFirst[idx]!.id)) matched.add(idx);
+          }
+        };
+        collectAfter(byExactKey.get(key));
+        byExactKey.delete(key);
+        if (wordCounts[index]! >= 3) {
+          collectAfter(byProperSuffix.get(key));
+          byProperSuffix.delete(key);
+        }
+        for (const suf of suffixesOf(key)) {
+          collectAfter(byExactKey.get(suf));
+        }
+        if (matched.size > 0) {
+          const ordered = [...matched].sort((a, b) => a - b);
+          for (const olderIdx of ordered) {
+            file(newestFirst[olderIdx]!, "alert resolved");
+          }
         }
       } else if (seen.has(key)) {
         file(row, "repeated by a newer copy");
       }
       seen.add(key);
-    });
+    }
   }
   if (related.length) await env.DB.batch(relatedStatements(env, related));
   return related.length;
