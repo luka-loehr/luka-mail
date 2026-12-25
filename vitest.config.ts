@@ -54,7 +54,9 @@ export default defineConfig({
   ],
   test: {
     include: ["tests/**/*.test.ts"],
-    // The workerd pool is slow to start on small machines; 5 s made healthy tests time out.
+    // Reuse one workerd instance sequentially across all 21 suites (cuts 46s -> 9s and avoids 21x isolate spawns).
+    isolate: false,
+    fileParallelism: false,
     testTimeout: 30_000,
     setupFiles: ["./tests/apply-migrations.ts"],
     coverage: { reporter: ["text", "html"] },
