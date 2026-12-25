@@ -5,7 +5,6 @@
 import { consumeMonthlyBudget, ResourceBudgetExceededError } from "./budget";
 import type { Env } from "./types";
 
-export const FREE_DAILY_NEURONS = 10_000;
 const USD_PER_NEURON = 0.011 / 1_000;
 
 interface ModelPrice {
@@ -77,24 +76,6 @@ export async function recordAiRun(env: Env, record: AiRunRecord): Promise<RunCos
     // guarantees all subsequent AI calls in this month are blocked.
   }
   return cost;
-}
-
-export interface DailyNeurons {
-  usedToday: number;
-  freeDaily: number;
-  // Cloudflare's free allocation resets at 00:00 UTC.
-  windowStartUtc: string;
-}
-
-export async function dailyNeurons(env: Env): Promise<DailyNeurons> {
-  const row = await env.DB.prepare(
-    "SELECT COALESCE(SUM(neurons), 0) AS used FROM ai_runs WHERE created_at >= date('now')")
-    .first<{ used: number }>();
-  return {
-    usedToday: Math.round((row?.used ?? 0) * 10) / 10,
-    freeDaily: FREE_DAILY_NEURONS,
-    windowStartUtc: `${new Date().toISOString().slice(0, 10)}T00:00:00Z`,
-  };
 }
 
 // What the autopilot (triage, drafts, brief) spent since 00:00 UTC.
