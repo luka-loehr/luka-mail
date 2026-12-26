@@ -81,6 +81,8 @@ export default {
   },
   async queue(batch: MessageBatch<MailQueueJob>, env: Env): Promise<void> {
     const guarded = withBudgetGuards(env);
+    const dlqStatements: D1PreparedStatement[] = [];
+    const dlqAckMessages: Message<MailQueueJob>[] = [];
     for (const message of batch.messages) {
       const job = message.body;
       try {
@@ -108,16 +110,24 @@ export default {
           // A reply draft or push delivery that failed five times is dropped:
           // the brief still lists the mail, and live mailbox sync still shows it.
           if (isPushJob(job)) {
-            await guarded.DB.prepare("DELETE FROM push_notification_outbox WHERE message_id = ?").bind(job.messageId).run();
+            dlqStatements.push(guarded.DB.prepare("DELETE FROM push_notification_outbox WHERE message_id = ?").bind(job.messageId));
           } else if (!isDraftJob(job)) {
-            await guarded.DB.prepare("UPDATE messages SET status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-              .bind(job.id).run();
+            dlqStatements.push(
+              guarded.DB.prepare("UPDATE messages SET status = 'failed', updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+                .bind(job.id),
+            );
           }
-          message.ack();
+          dlqAckMessages.push(message);
         } else {
           message.retry();
         }
       }
+    }
+    if (dlqStatements.length > 0) {
+      await guarded.DB.batch(dlqStatements);
+    }
+    for (const message of dlqAckMessages) {
+      message.ack();
     }
   },
 } satisfies ExportedHandler<Env, MailQueueJob>;
