@@ -3,6 +3,7 @@
 // Every ceiling is calibrated to stay strictly <= $10/month (most well inside
 // Cloudflare's included free tier) even under a retry loop or abuse spike.
 
+import { priceRun } from "./usage";
 import type { Env, MailQueueJob } from "./types";
 
 export const MONTHLY_AI_HARD_CAP_USD = 5.0;
@@ -274,14 +275,50 @@ function wrapEmail(email: SendEmail, env: Pick<Env, "DB">): SendEmail {
   });
 }
 
+function microUsd(model: string, inputTokens: number, outputTokens: number): number {
+  const { costUsd } = priceRun(model, { inputTokens, cachedInputTokens: 0, outputTokens });
+  return Math.max(1, Math.ceil(costUsd * 1_000_000));
+}
+
+async function guardedInference(env: Pick<Env, "DB">, model: string, input: unknown, run: () => Promise<unknown>) {
+  const now = new Date();
+  const cap = MONTHLY_RESOURCE_CAPS.ai_micro_usd;
+  const decision = model === "@cf/cloudflare/clef" || model === "@cf/cloudflare/clef-flash";
+  const output = decision ? 0 : (input as { max_tokens?: number })?.max_tokens;
+  if (!env.DB || output === undefined || !Number.isSafeInteger(output) || output < (decision ? 0 : 1) || output > 700) {
+    throw new ResourceBudgetExceededError("ai_micro_usd", currentBudgetMonth(now), cap);
+  }
+
+  // Reserve for serialized UTF-8 bytes plus template overhead. A failed
+  // request or missing usage keeps its reservation, including across retries.
+  const bytes = new TextEncoder().encode(JSON.stringify(input)).length;
+  const reserved = microUsd(model, bytes + 1024, output);
+  await consumeMonthlyBudget(env, "ai_requests", 1, now);
+  await consumeMonthlyBudget(env, "ai_micro_usd", reserved, now);
+  const result = await run();
+  const usage = (result as { usage?: Record<string, number> } | null)?.usage;
+  const prompt = usage?.input_tokens ?? usage?.prompt_tokens;
+  const generated = decision ? 0 : usage?.output_tokens ?? usage?.completion_tokens;
+  if (prompt && Number.isSafeInteger(prompt) && prompt > 0 &&
+      generated !== undefined && Number.isSafeInteger(generated) && generated >= 0) {
+    const actual = microUsd(model, prompt, generated);
+    if (actual !== reserved) {
+      // Use the original month even if the request crossed midnight.
+      await env.DB.prepare(
+        "UPDATE resource_usage_monthly SET used = MIN(?, used + ?), updated_at = CURRENT_TIMESTAMP " +
+        "WHERE month = ? AND resource = 'ai_micro_usd' AND used >= ?",
+      ).bind(cap, actual - reserved, currentBudgetMonth(now), reserved).run();
+    }
+  }
+  return result;
+}
+
 function wrapAi(ai: Ai, env: Pick<Env, "DB">): Ai {
   return new Proxy(ai, {
     get(target, prop, receiver) {
       if (prop === "run") {
         return async (...args: Parameters<Ai["run"]>) => {
-          await assertMonthlyBudgetAvailable(env, "ai_micro_usd");
-          await consumeMonthlyBudget(env, "ai_requests", 1);
-          return target.run(...args);
+          return guardedInference(env, String(args[0]), args[1], () => target.run(...args));
         };
       }
       const value = Reflect.get(target, prop, receiver);

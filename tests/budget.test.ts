@@ -23,6 +23,31 @@ describe("hard monthly resource spend caps", () => {
     await env.DB.prepare("DELETE FROM resource_usage_monthly").run();
   });
 
+  it("reserves the final AI allowance once across simultaneous calls and retains uncertain charges", async () => {
+    const run = vi.fn().mockResolvedValue({});
+    const guarded = withBudgetGuards({ ...env, AI: { run } } as unknown as Env);
+    const month = currentBudgetMonth();
+    const limit = MONTHLY_RESOURCE_CAPS.ai_micro_usd;
+    await env.DB.prepare("INSERT INTO resource_usage_monthly (month, resource, used) VALUES (?, 'ai_micro_usd', ?)")
+      .bind(month, limit - 247).run();
+    const calls = await Promise.allSettled(Array.from({ length: 8 }, () =>
+      guarded.AI.run("@cf/cloudflare/clef" as Parameters<Ai["run"]>[0], {} as never)));
+    expect(calls.filter(c => c.status === "fulfilled")).toHaveLength(1);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(await env.DB.prepare("SELECT used FROM resource_usage_monthly WHERE resource = 'ai_micro_usd'")
+      .first("used")).toBe(limit);
+  });
+
+  it("settles known usage and retains the full estimate for an ambiguous failure", async () => {
+    const run = vi.fn().mockResolvedValueOnce({ usage: { input_tokens: 100 } }).mockRejectedValueOnce(new Error("timeout"));
+    const guarded = withBudgetGuards({ ...env, AI: { run } } as unknown as Env);
+    const invoke = () => guarded.AI.run("@cf/cloudflare/clef" as Parameters<Ai["run"]>[0], {} as never);
+    await invoke();
+    await expect(invoke()).rejects.toThrow("timeout");
+    expect(await env.DB.prepare("SELECT used FROM resource_usage_monthly WHERE resource = 'ai_micro_usd'")
+      .first("used")).toBe(24 + 247);
+  });
+
   it("blocks R2 put/list/get/head once Class A, Class B, or bytes caps are reached", async () => {
     const month = currentBudgetMonth();
     const putSpy = vi.fn().mockResolvedValue(null);
