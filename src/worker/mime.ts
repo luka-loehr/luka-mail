@@ -164,12 +164,6 @@ export async function sendPreparedEmail(env: Env, from: string, recipient: strin
   return env.EMAIL.send(new EmailMessage(from, recipient, raw));
 }
 
-export async function sendEmail(env: Env, input: OutboundMessage): Promise<PreparedEmail> {
-  const prepared = prepareEmail(input);
-  await Promise.all(prepared.recipients.map((recipient) => sendPreparedEmail(env, input.from, recipient.address, prepared.raw)));
-  return prepared;
-}
-
 function uniqueRecipients(input: Pick<OutboundMessage, "to" | "cc" | "bcc">): OutboundRecipient[] {
   const selected = new Map<string, OutboundRecipient>();
   for (const [kind, addresses] of [["to", input.to], ["cc", input.cc], ["bcc", input.bcc]] as const) {
